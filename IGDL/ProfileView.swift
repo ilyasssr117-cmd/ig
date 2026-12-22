@@ -1,0 +1,509 @@
+import SwiftUI
+
+/// Profile tab — the original richer design: profile card with
+/// gradient-ring avatar, stats, bio, 2x2 actions, bulk download,
+/// Posts/Reels grid. Only the excess text is gone.
+/// Tapping a post opens a preview, never a download.
+struct ProfileView: View {
+    @ObservedObject private var state = AppState.shared
+    @State private var field = ""
+    @State private var loading = false
+    @State private var working = false
+    @State private var progress = ""
+    @State private var info: ProfileInfo?
+    @State private var posts: [GridPost] = []
+    @State private var reels: [GridPost]?
+    @State private var cursor = ""
+    @State private var hasNext = false
+    @State private var mode: BulkMode = .all
+    @State private var gridTab: GridTab = .posts
+    @State private var preview: PreviewRequest?
+
+    private enum GridTab: String, CaseIterable {
+        case posts, reels
+        var label: String { self == .posts ? "Posts" : "Reels" }
+    }
+
+    /// Posts = feed only. Reels = clips tab merged with clips
+    /// found in the timeline, deduped — never empty when the
+    /// timeline contained reels.
+    private var grid: [GridPost] {
+        if gridTab == .posts {
+            return posts.filter { !$0.isClip }
+        }
+        var seen = Set<String>()
+        var merged: [GridPost] = []
+        for post in (reels ?? []) + posts.filter({ $0.isClip })
+        where seen.insert(post.shortcode).inserted {
+            merged.append(post)
+        }
+        return merged
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Bulk & more")
+                    .font(.system(size: 34, weight: .bold))
+                    .foregroundColor(Theme.text)
+                Spacer().frame(height: 20)
+
+                HStack(spacing: 10) {
+                    Text("@")
+                        .foregroundColor(Theme.sub)
+                        .font(.system(size: 17, weight: .semibold))
+                    TextField("username", text: $field)
+                        .foregroundColor(Theme.text)
+                        .font(.system(size: 17, weight: .semibold))
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .submitLabel(.search)
+                        .onSubmit { load() }
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 56)
+                .background(Theme.fill)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                Spacer().frame(height: 14)
+                RedButton(label: loading ? "Loading…" : "Load profile",
+                          icon: "person.crop.circle", busy: loading) {
+                    load()
+                }
+
+                if let info {
+                    Spacer().frame(height: 18)
+                    profileCard(info)
+                    Spacer().frame(height: 14)
+                    actionGrid(info)
+                    if !info.isPrivate {
+                        Spacer().frame(height: 24)
+                        bulkSection(info)
+                        Spacer().frame(height: 24)
+                        Segments(values: GridTab.allCases, selected: $gridTab,
+                                 labelOf: { $0.label }) { tab in
+                            if tab == .reels { loadReelsIfNeeded() }
+                        }
+                        Spacer().frame(height: 12)
+                        if grid.isEmpty && !loading {
+                            Text("Nothing here")
+                                .foregroundColor(Theme.sub)
+                                .frame(maxWidth: .infinity)
+                                .padding(.top, 30)
+                        } else {
+                            LazyVGrid(
+                                columns: Array(
+                                    repeating: GridItem(.flexible(), spacing: 3),
+                                    count: 3),
+                                spacing: 3
+                            ) {
+                                ForEach(grid) { post in
+                                    gridCell(post, info: info)
+                                }
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 12,
+                                                        style: .continuous))
+                        }
+                        if gridTab == .posts && hasNext {
+                            Spacer().frame(height: 14)
+                            SoftButton(label: loading ? "Loading…" : "More",
+                                       enabled: !loading) {
+                                loadMore()
+                            }
+                        }
+                    }
+                } else if loading {
+                    ProgressView()
+                        .tint(Theme.red)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 44)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 18)
+            .padding(.bottom, Theme.dockInset)
+        }
+        .background(Theme.bg)
+        .onChange(of: state.pendingProfile) { pending in
+            guard let pending, !pending.isEmpty else { return }
+            state.pendingProfile = nil
+            field = pending
+            load()
+        }
+        .fullScreenCover(item: $preview) { request in
+            PreviewView(request: request)
+        }
+    }
+
+    // MARK: - Pieces
+
+    private func profileCard(_ info: ProfileInfo) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 16) {
+                RemoteImage(candidates: info.picCandidates, maxPixel: 600)
+                    .frame(width: 84, height: 84)
+                    .clipShape(Circle())
+                    .overlay(
+                        Circle().strokeBorder(
+                            LinearGradient(
+                                colors: [Theme.red,
+                                         Color(red: 1, green: 0.45, blue: 0.1)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing),
+                            lineWidth: 3))
+                    .onTapGesture { openPhoto(info) }
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text("@\(info.username)")
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundColor(Theme.text)
+                            .lineLimit(1)
+                        if info.isVerified {
+                            Image(systemName: "checkmark.seal.fill")
+                                .foregroundColor(Theme.red)
+                                .font(.system(size: 16))
+                        }
+                    }
+                    if !info.fullName.isEmpty {
+                        Text(info.fullName)
+                            .font(.system(size: 17, design: .serif).italic())
+                            .foregroundColor(Theme.sub)
+                            .lineLimit(1)
+                    }
+                    if info.isPrivate {
+                        Text("Private account")
+                            .font(.system(size: 13))
+                            .foregroundColor(Theme.sub)
+                    }
+                }
+                Spacer()
+            }
+            Spacer().frame(height: 18)
+            HStack(spacing: 0) {
+                stat(max(info.posts, posts.count), "Posts")
+                stat(info.followers, "Followers")
+                stat(info.following, "Following")
+            }
+            if !info.bio.isEmpty {
+                Spacer().frame(height: 14)
+                Text(info.bio)
+                    .font(.system(size: 15))
+                    .foregroundColor(Theme.text.opacity(0.85))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(18)
+        .background(Theme.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
+    private func stat(_ value: Int, _ label: String) -> some View {
+        VStack(spacing: 2) {
+            Text(fmtCount(value))
+                .font(.system(size: 20, weight: .bold))
+                .foregroundColor(Theme.text)
+            Text(label)
+                .font(.system(size: 14))
+                .foregroundColor(Theme.sub)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func actionGrid(_ info: ProfileInfo) -> some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                SoftButton(label: "Profile pic", icon: "person.crop.rectangle",
+                           enabled: !working) { openPhoto(info) }
+                SoftButton(label: "Stories", icon: "circle",
+                           enabled: !working && !info.isPrivate) {
+                    openStories(info)
+                }
+            }
+            HStack(spacing: 10) {
+                SoftButton(label: "Highlights", icon: "star",
+                           enabled: !working && !info.isPrivate) {
+                    downloadHighlights(info)
+                }
+                SoftButton(label: "Bulk stories", icon: "square.stack.3d.up",
+                           enabled: !working && !info.isPrivate) {
+                    downloadBulkStories(info)
+                }
+            }
+        }
+    }
+
+    private func bulkSection(_ info: ProfileInfo) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionTitle(text: "Bulk download")
+            Spacer().frame(height: 12)
+            Segments(values: BulkMode.allCases, selected: $mode,
+                     labelOf: { $0.label })
+            if !progress.isEmpty {
+                Spacer().frame(height: 10)
+                Text(progress)
+                    .font(.system(size: 13))
+                    .foregroundColor(Theme.sub)
+            }
+            Spacer().frame(height: 12)
+            RedButton(label: working ? "Working…" : "Download all",
+                      icon: "arrow.down.circle.fill", busy: working) {
+                bulk(info)
+            }
+        }
+    }
+
+    private func gridCell(_ post: GridPost, info: ProfileInfo) -> some View {
+        ZStack(alignment: .topTrailing) {
+            RemoteImage(post.thumbUrl, maxPixel: 500)
+                .aspectRatio(1, contentMode: .fill)
+                .clipped()
+            if post.isVideo || post.isCarousel {
+                Image(systemName: post.isCarousel
+                      ? "square.stack.3d.up.fill" : "play.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(.white)
+                    .shadow(color: .black.opacity(0.6), radius: 4)
+                    .padding(7)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { openPost(post, info: info) }
+    }
+
+    // MARK: - Actions
+
+    private func load() {
+        guard let username = parseUsername(field) else {
+            ToastCenter.shared.show("Enter a username")
+            return
+        }
+        loading = true
+        info = nil
+        posts = []
+        reels = nil
+        gridTab = .posts
+        Task {
+            do {
+                let loaded = try await state.engine.loadProfile(username)
+                info = loaded.info
+                posts = loaded.posts
+                cursor = loaded.cursor
+                hasNext = loaded.hasNext
+                ImageLoader.shared.prefetch(
+                    loaded.posts.map { $0.thumbUrl }, maxPixel: 500)
+                hapticSuccess()
+            } catch {
+                ToastCenter.shared.show("Could not open @\(username)")
+            }
+            loading = false
+        }
+    }
+
+    private func loadMore() {
+        guard let info, hasNext, !loading else { return }
+        loading = true
+        Task {
+            let next = await state.engine.nextPage(info, cursor: cursor)
+            let known = Set(posts.map { $0.shortcode })
+            posts += next.posts.filter { !known.contains($0.shortcode) }
+            cursor = next.cursor
+            hasNext = next.hasNext
+            loading = false
+        }
+    }
+
+    private func loadReelsIfNeeded() {
+        guard let info, reels == nil, !loading else { return }
+        loading = true
+        Task {
+            reels = await state.engine.loadReels(info)
+            ImageLoader.shared.prefetch(
+                (reels ?? []).map { $0.thumbUrl }, maxPixel: 500)
+            loading = false
+        }
+    }
+
+    /// Tap = preview, instantly. Direct media opens as-is;
+    /// otherwise the poster shows while it resolves behind it.
+    private func openPost(_ post: GridPost, info: ProfileInfo) {
+        let category = post.category
+        if post.directComplete {
+            preview = PreviewRequest(
+                shortcode: post.shortcode,
+                title: "@\(info.username)",
+                posterUrl: post.thumbUrl,
+                items: post.directItems.map {
+                    $0.with(username: info.username,
+                            shortcode: post.shortcode,
+                            category: category,
+                            thumbUrl: post.thumbUrl)
+                })
+            return
+        }
+        let engine = state.engine
+        preview = PreviewRequest(
+            shortcode: post.shortcode,
+            title: "@\(info.username)",
+            posterUrl: post.thumbUrl,
+            items: [],
+            resolve: {
+                guard let result = try? await engine.resolvePost(
+                    post.shortcode, expectVideo: post.isVideo)
+                else { return [] }
+                return result.items.map {
+                    $0.with(username: info.username,
+                            shortcode: post.shortcode,
+                            category: category,
+                            thumbUrl: post.thumbUrl)
+                }
+            })
+    }
+
+    private func openPhoto(_ info: ProfileInfo) {
+        guard !working else { return }
+        // Instant preview from the card picture; full-size loads in.
+        let best = info.bestPic
+        preview = PreviewRequest(
+            title: "@\(info.username)",
+            posterUrl: best,
+            items: best.isEmpty ? [] : [
+                MediaItem(kind: .picture, url: fullSizePic(best),
+                          username: info.username, thumbUrl: best,
+                          category: .posts),
+            ])
+    }
+
+    private func openStories(_ info: ProfileInfo) {
+        guard !working else { return }
+        let engine = state.engine
+        preview = PreviewRequest(
+            title: "@\(info.username)",
+            posterUrl: info.bestPic,
+            items: [],
+            resolve: { await engine.stories(info.username) })
+    }
+
+    private func downloadItems(_ items: [MediaItem], stemBase: String) async -> Int {
+        guard !items.isEmpty else { return 0 }
+        let jobs = await DownloadManager.shared.downloadAll(items) { _, i in
+            items.count == 1 ? stemBase : "\(stemBase)_\(i + 1)"
+        }
+        return jobs.filter { $0.savedVerified }.count
+    }
+
+    private func downloadHighlights(_ info: ProfileInfo) {
+        guard !working else { return }
+        working = true
+        Task {
+            let ids = await state.engine.highlightIds(info.username)
+            if ids.isEmpty {
+                ToastCenter.shared.show("No highlights")
+                working = false
+                return
+            }
+            var saved = 0
+            for (index, id) in ids.enumerated() {
+                progress = "Highlight \(index + 1)/\(ids.count)"
+                let items = await state.engine.highlight(
+                    id, username: info.username)
+                saved += await downloadItems(items, stemBase: "highlight_\(id)")
+            }
+            progress = ""
+            working = false
+            ToastCenter.shared.show(
+                saved > 0 ? "Saved \(saved) to Library" : "Could not save.")
+            if saved > 0 { hapticSuccess() }
+        }
+    }
+
+    private func downloadBulkStories(_ info: ProfileInfo) {
+        guard !working else { return }
+        working = true
+        Task {
+            progress = "Stories…"
+            var saved = await downloadItems(
+                await state.engine.stories(info.username), stemBase: "story")
+            let ids = await state.engine.highlightIds(info.username)
+            for (index, id) in ids.enumerated() {
+                progress = "Highlight \(index + 1)/\(ids.count)"
+                let items = await state.engine.highlight(
+                    id, username: info.username)
+                saved += await downloadItems(items, stemBase: "highlight_\(id)")
+            }
+            progress = ""
+            working = false
+            ToastCenter.shared.show(
+                saved > 0 ? "Saved \(saved) to Library" : "No stories")
+            if saved > 0 { hapticSuccess() }
+        }
+    }
+
+    private func bulk(_ info: ProfileInfo) {
+        guard !working, !info.isPrivate else { return }
+        working = true
+        let bulkMode = mode
+        Task {
+            progress = "Collecting…"
+            var all = posts
+            var nextCursor = cursor
+            var more = hasNext
+            while more {
+                let next = await state.engine.nextPage(info, cursor: nextCursor)
+                if next.posts.isEmpty { break }
+                let known = Set(all.map { $0.shortcode })
+                all += next.posts.filter { !known.contains($0.shortcode) }
+                nextCursor = next.cursor
+                more = next.hasNext
+                progress = "Collecting… \(all.count)"
+            }
+            if bulkMode != .pictures {
+                let loadedReels: [GridPost]
+                if let reels {
+                    loadedReels = reels
+                } else {
+                    loadedReels = await state.engine.loadReels(info)
+                    reels = loadedReels
+                }
+                let known = Set(all.map { $0.shortcode })
+                all += loadedReels.filter { !known.contains($0.shortcode) }
+            }
+
+            let targets = all.filter { bulkMode.acceptsPost($0) }
+            var saved = 0
+            for (index, post) in targets.enumerated() {
+                if Store.shared.isDone(info.username, post.shortcode) { continue }
+                progress = "\(index + 1) / \(targets.count)"
+                var items = post.directItems.filter { bulkMode.accepts($0.kind) }
+                if items.isEmpty || post.isCarousel {
+                    if let result = try? await state.engine.resolvePost(
+                        post.shortcode,
+                        expectVideo: post.isVideo && bulkMode == .videos) {
+                        items = result.items.filter { bulkMode.accepts($0.kind) }
+                    } else {
+                        items = []
+                    }
+                }
+                let tagged = items.map {
+                    $0.with(username: info.username,
+                            shortcode: post.shortcode,
+                            category: post.category,
+                            thumbUrl: post.thumbUrl)
+                }
+                guard !tagged.isEmpty else { continue }
+                let jobs = await DownloadManager.shared.downloadAll(tagged) { _, i in
+                    tagged.count == 1 ? post.shortcode : "\(post.shortcode)_\(i + 1)"
+                }
+                let verified = jobs.filter { $0.savedVerified }.count
+                if verified > 0 {
+                    saved += verified
+                    Store.shared.markDone(info.username, post.shortcode)
+                }
+            }
+            progress = ""
+            working = false
+            ToastCenter.shared.show(
+                saved > 0 ? "Saved \(saved) to Library" : "Nothing new")
+            if saved > 0 { hapticSuccess() }
+        }
+    }
+}

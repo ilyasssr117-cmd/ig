@@ -71,10 +71,21 @@ private func bestUrl(_ candidates: [Any]?, keys: [String] = ["url", "src"]) -> S
 
 /// Recursive media collector over any decoded JSON tree.
 /// A poster-only reel node yields nothing (no video_url/versions).
+///
+/// Classification is decided here, from source metadata, never
+/// from kind/extension: product_type clips/igtv (or _reel) is a
+/// reel; a story/highlight hint wins over everything; otherwise
+/// the caller's hint (a /reel/ link, a reels tab) or post.
+/// Carousel children are forced to post (unless the whole thing
+/// is a story): a video inside a post carousel is not a reel.
 func collectMedia(_ node: Any?, into out: inout [MediaItem],
-                  seen: inout Set<String>, route: String = "") {
+                  seen: inout Set<String>, route: String = "",
+                  hint: MediaCategory = .posts, inCarousel: Bool = false) {
     if let list = jArr(node) {
-        for child in list { collectMedia(child, into: &out, seen: &seen, route: route) }
+        for child in list {
+            collectMedia(child, into: &out, seen: &seen, route: route,
+                         hint: hint, inCarousel: inCarousel)
+        }
         return
     }
     guard let node = jDict(node) else { return }
@@ -95,13 +106,25 @@ func collectMedia(_ node: Any?, into out: inout [MediaItem],
     let owner = jDict(node["owner"]) ?? jDict(node["user"])
     let username = owner.map { jStr($0["username"]) } ?? ""
 
+    let productType = jStr(node["product_type"])
+    let nodeCategory: MediaCategory = {
+        if hint == .stories { return .stories }
+        if inCarousel { return .posts }
+        if productType == "clips" || productType == "igtv"
+            || (node["_reel"] as? Bool) == true {
+            return .reels
+        }
+        return hint
+    }()
+
     func add(_ kind: MediaKind, _ url: String, width: Int = 0, height: Int = 0,
              thumb: String = "") {
         if url.isEmpty { return }
         let item = MediaItem(
             kind: kind, url: url, shortcode: shortcode, mediaId: mediaId,
             username: username, thumbUrl: thumb, width: width, height: height,
-            route: route, takenAt: takenAt)
+            route: route, takenAt: takenAt, productType: productType,
+            category: nodeCategory)
         if seen.insert(item.key).inserted { out.append(item) }
     }
 
@@ -115,7 +138,10 @@ func collectMedia(_ node: Any?, into out: inout [MediaItem],
         }
         for child in children {
             let inner = jDict(child)?["node"] ?? child
-            collectMedia(inner, into: &out, seen: &seen, route: route)
+            // A video child of a post carousel stays a post video,
+            // even if the child node carries clip-ish fields.
+            collectMedia(inner, into: &out, seen: &seen, route: route,
+                         hint: hint, inCarousel: true)
         }
         return
     }
@@ -168,7 +194,8 @@ func collectMedia(_ node: Any?, into out: inout [MediaItem],
     }
 
     for value in node.values where value is [String: Any] || value is [Any] {
-        collectMedia(value, into: &out, seen: &seen, route: route)
+        collectMedia(value, into: &out, seen: &seen, route: route,
+                     hint: hint, inCarousel: inCarousel)
     }
 }
 
@@ -276,11 +303,12 @@ func rawVideoUrl(_ page: String) -> String {
 /// All media in a post/profile/story page, with the raw-CDN mining
 /// fallback for carousel slides (feed-photo paths t51.*-15 only).
 func itemsFromHtml(_ page: String, route: String = "",
-                   targetCode: String = "") -> [MediaItem] {
+                   targetCode: String = "",
+                   hint: MediaCategory = .posts) -> [MediaItem] {
     var items: [MediaItem] = []
     var seen = Set<String>()
     for blob in extractJsonBlobs(page) {
-        collectMedia(blob, into: &items, seen: &seen, route: route)
+        collectMedia(blob, into: &items, seen: &seen, route: route, hint: hint)
     }
     if !targetCode.isEmpty && items.contains(where: { !$0.shortcode.isEmpty }) {
         items = items.filter { $0.shortcode.isEmpty || $0.shortcode == targetCode }
@@ -291,7 +319,8 @@ func itemsFromHtml(_ page: String, route: String = "",
         if !video.isEmpty {
             if items.count == 1 && !items[0].isVideo { items = [] }
             items.append(MediaItem(kind: .video, url: video,
-                                   shortcode: targetCode, route: route))
+                                   shortcode: targetCode, route: route,
+                                   category: hint))
         }
     }
 
@@ -318,7 +347,7 @@ func itemsFromHtml(_ page: String, route: String = "",
             for entry in best.values {
                 items.append(MediaItem(kind: .picture, url: entry.1,
                                        shortcode: targetCode, thumbUrl: entry.1,
-                                       route: route))
+                                       route: route, category: hint))
             }
         }
     }
@@ -331,7 +360,7 @@ func itemsFromHtml(_ page: String, route: String = "",
             let clean = unescapeHtml(url)
             items.append(MediaItem(kind: .picture, url: clean,
                                    shortcode: targetCode, thumbUrl: clean,
-                                   route: route))
+                                   route: route, category: hint))
         }
     }
     return items

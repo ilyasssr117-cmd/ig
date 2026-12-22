@@ -146,14 +146,14 @@ final class Engine {
 
     // MARK: - Surfaces
 
-    private func polarisPage(_ shortcode: String) async throws -> [MediaItem] {
+    private func polarisPage(_ shortcode: String, hint: MediaCategory) async throws -> [MediaItem] {
         for path in ["/p/\(shortcode)/", "/reel/\(shortcode)/"] {
             let page = try await router.fetch(
                 "polaris_page", "https://www.instagram.com\(path)", kind: "page")
             harvestPreloaders(page)
             noteExpected(expectedCarouselCount(page))
             let items = itemsFromHtml(page, route: "polaris_page",
-                                      targetCode: shortcode)
+                                      targetCode: shortcode, hint: hint)
             if items.isEmpty
                 && !page.contains("if_not_gated_logged_out")
                 && (page.contains("ruling") || page.contains("gated")) {
@@ -164,7 +164,7 @@ final class Engine {
         return []
     }
 
-    private func graphqlSurface(_ shortcode: String) async throws -> [MediaItem] {
+    private func graphqlSurface(_ shortcode: String, hint: MediaCategory) async throws -> [MediaItem] {
         var attempts: [(String, String, String, [String: Any])] = []
         for (name, value) in harvestedSnapshot() where name.contains("PostRoot") {
             let endpoint = name.contains("LoggedOut") ? "/api/graphql" : "/graphql/query"
@@ -196,7 +196,7 @@ final class Engine {
                 var items: [MediaItem] = []
                 var seen = Set<String>()
                 collectMedia(data["data"] ?? data, into: &items,
-                             seen: &seen, route: "graphql")
+                             seen: &seen, route: "graphql", hint: hint)
                 if !items.isEmpty { return items }
             } catch let e as RouteClosed {
                 if e.status == 429 { break }
@@ -207,17 +207,17 @@ final class Engine {
         return []
     }
 
-    private func embed(_ shortcode: String, captioned: Bool) async throws -> [MediaItem] {
+    private func embed(_ shortcode: String, captioned: Bool, hint: MediaCategory) async throws -> [MediaItem] {
         let route = captioned ? "embed_captioned" : "embed"
         let page = try await router.fetch(
             route,
             "https://www.instagram.com/p/\(shortcode)/embed/\(captioned ? "captioned/" : "")",
             kind: "page")
         noteExpected(expectedCarouselCount(page))
-        return itemsFromHtml(page, route: route, targetCode: shortcode)
+        return itemsFromHtml(page, route: route, targetCode: shortcode, hint: hint)
     }
 
-    private func mediaApi(_ shortcode: String) async throws -> [MediaItem] {
+    private func mediaApi(_ shortcode: String, hint: MediaCategory) async throws -> [MediaItem] {
         let mediaId = shortcodeToMediaId(shortcode)
         let raw = try await router.fetch(
             "media_api", "https://i.instagram.com/api/v1/media/\(mediaId)/info/")
@@ -227,11 +227,11 @@ final class Engine {
         var items: [MediaItem] = []
         var seen = Set<String>()
         collectMedia(jDict(parsed)?["items"] ?? parsed, into: &items,
-                     seen: &seen, route: "media_api")
+                     seen: &seen, route: "media_api", hint: hint)
         return items
     }
 
-    private func savefrom(_ shortcode: String) async throws -> [MediaItem] {
+    private func savefrom(_ shortcode: String, hint: MediaCategory) async throws -> [MediaItem] {
         let postUrl = "https://www.instagram.com/p/\(shortcode)/"
         _ = try? await router.fetch(
             "savefrom", "https://en1.savefrom.net/15xA/download-from-instagram",
@@ -259,7 +259,7 @@ final class Engine {
             let lower = path.lowercased()
             let isVideo = lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")
             items.append(MediaItem(kind: isVideo ? .video : .picture, url: url,
-                                   shortcode: shortcode, thumbUrl: isVideo ? "" : url, route: "savefrom"))
+                                   shortcode: shortcode, thumbUrl: isVideo ? "" : url, route: "savefrom", category: hint))
         }
         for m in page.regexMatches("media\\.sf-converter\\.com/get\\?([^\"'<> ]+)") {
             guard let query = page.group(m, 1) else { continue }
@@ -280,7 +280,7 @@ final class Engine {
         return items
     }
 
-    private func interapi(_ shortcode: String) async throws -> [MediaItem] {
+    private func interapi(_ shortcode: String, hint: MediaCategory) async throws -> [MediaItem] {
         let postUrl = "https://www.instagram.com/p/\(shortcode)/"
         let encoded = postUrl.addingPercentEncoding(
             withAllowedCharacters: .alphanumerics.union(
@@ -313,7 +313,7 @@ final class Engine {
                 if best[path] == nil { order.append(path) }
                 best[path] = (size, MediaItem(
                     kind: isVideo ? .video : .picture, url: url,
-                    shortcode: shortcode, thumbUrl: isVideo ? "" : url, route: "interapi"))
+                    shortcode: shortcode, thumbUrl: isVideo ? "" : url, route: "interapi", category: hint))
             }
         }
         return order.compactMap { best[$0]?.1 }
@@ -337,7 +337,7 @@ final class Engine {
     /// indown.net ajaxSearch — resolves carousels/stories Instagram
     /// withholds from logged-out visitors.
     func indown(_ targetUrl: String, vt: String = "reel",
-                shortcode: String = "") async throws -> [MediaItem] {
+                shortcode: String = "", hint: MediaCategory = .posts) async throws -> [MediaItem] {
         let raw = try await router.fetch(
             "indown", "https://indown.net/api/ajaxSearch",
             referer: "https://indown.net/",
@@ -367,7 +367,8 @@ final class Engine {
             let lower = path.lowercased()
             let isVideo = lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")
             items.append(MediaItem(kind: isVideo ? .video : .picture, url: url,
-                                   shortcode: shortcode, thumbUrl: isVideo ? "" : url, route: "indown"))
+                                   shortcode: shortcode, thumbUrl: isVideo ? "" : url, route: "indown",
+                                   category: vt == "story" ? .stories : hint))
         }
         return items
     }
@@ -428,7 +429,7 @@ final class Engine {
         return decoded
     }
 
-    private func snapsave(_ shortcode: String) async throws -> [MediaItem] {
+    private func snapsave(_ shortcode: String, hint: MediaCategory) async throws -> [MediaItem] {
         let raw = try await router.fetch(
             "snapsave", "https://snapsave.app/action.php?lang=en",
             referer: "https://snapsave.app/",
@@ -455,7 +456,7 @@ final class Engine {
             let isVideo = kind == .video
                 || (kind == nil && (lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")))
             items.append(MediaItem(kind: isVideo ? .video : .picture, url: url,
-                                   shortcode: shortcode, thumbUrl: isVideo ? "" : url, route: "snapsave"))
+                                   shortcode: shortcode, thumbUrl: isVideo ? "" : url, route: "snapsave", category: hint))
         }
         let ns = page as NSString
         let starts = page.regexMatches("download-items(?![\\w-])")
@@ -484,21 +485,21 @@ final class Engine {
         return items
     }
 
-    private func ogMeta(_ shortcode: String) async throws -> [MediaItem] {
+    private func ogMeta(_ shortcode: String, hint: MediaCategory) async throws -> [MediaItem] {
         let page = try await router.fetch(
             "og_meta", "https://www.instagram.com/reel/\(shortcode)/", kind: "page")
         if let m = page.firstRegexMatch(
             "property=\"og:video(?::secure_url)?\"\\s+content=\"([^\"]+)\""),
            let url = page.group(m, 1) {
             return [MediaItem(kind: .video, url: unescapeHtml(url),
-                              shortcode: shortcode, route: "og_meta")]
+                              shortcode: shortcode, route: "og_meta", category: hint)]
         }
         if let m = page.firstRegexMatch(
             "property=\"og:image\"\\s+content=\"([^\"]+)\""),
            let url = page.group(m, 1) {
             let clean = unescapeHtml(url)
             return [MediaItem(kind: .picture, url: clean,
-                              shortcode: shortcode, thumbUrl: clean, route: "og_meta")]
+                              shortcode: shortcode, thumbUrl: clean, route: "og_meta", category: hint)]
         }
         return []
     }
@@ -515,8 +516,14 @@ final class Engine {
     /// ~3s grace period so a 1-picture embed cannot mask a
     /// carousel. og:image is only fetched when nothing else
     /// produced media.
+    /// `hint` is what the caller knows from context (a /reel/
+    /// link, the reels tab). Payload metadata (product_type
+    /// clips/igtv) overrides a post hint inside collectMedia;
+    /// surfaces without metadata stamp the hint. Nothing here
+    /// classifies from kind/extension.
     func resolvePost(_ shortcode: String, expectVideo: Bool = false,
-                     minItems: Int = 1) async throws -> ResolveResult {
+                     minItems: Int = 1,
+                     hint: MediaCategory = .posts) async throws -> ResolveResult {
         guard validShortcode(shortcode) else {
             throw IgdlError("Invalid link.")
         }
@@ -526,18 +533,18 @@ final class Engine {
         lock.unlock()
 
         let surfaces: [(String, () async throws -> [MediaItem])] = [
-            ("polaris_page", { try await self.polarisPage(shortcode) }),
-            ("graphql", { try await self.graphqlSurface(shortcode) }),
-            ("embed_captioned", { try await self.embed(shortcode, captioned: true) }),
-            ("media_api", { try await self.mediaApi(shortcode) }),
-            ("embed", { try await self.embed(shortcode, captioned: false) }),
-            ("savefrom", { try await self.savefrom(shortcode) }),
-            ("interapi", { try await self.interapi(shortcode) }),
+            ("polaris_page", { try await self.polarisPage(shortcode, hint: hint) }),
+            ("graphql", { try await self.graphqlSurface(shortcode, hint: hint) }),
+            ("embed_captioned", { try await self.embed(shortcode, captioned: true, hint: hint) }),
+            ("media_api", { try await self.mediaApi(shortcode, hint: hint) }),
+            ("embed", { try await self.embed(shortcode, captioned: false, hint: hint) }),
+            ("savefrom", { try await self.savefrom(shortcode, hint: hint) }),
+            ("interapi", { try await self.interapi(shortcode, hint: hint) }),
             ("indown", {
                 try await self.indown("https://www.instagram.com/p/\(shortcode)/",
-                                      shortcode: shortcode)
+                                      shortcode: shortcode, hint: hint)
             }),
-            ("snapsave", { try await self.snapsave(shortcode) }),
+            ("snapsave", { try await self.snapsave(shortcode, hint: hint) }),
         ]
         let allowed = Set(router.order(surfaces.map { $0.0 }))
         let active = surfaces.filter { allowed.contains($0.0) }
@@ -588,7 +595,7 @@ final class Engine {
         }
         var all = merged
         if usable(all).isEmpty && !expectVideo {
-            if let items = try? await ogMeta(shortcode) {
+            if let items = try? await ogMeta(shortcode, hint: hint) {
                 var seen = Set(all.map { $0.key })
                 for item in items where seen.insert(item.key).inserted {
                     all.append(item)
@@ -656,8 +663,20 @@ private final class RaceState {
         lock.lock()
         if finished { lock.unlock(); return }
         expected = max(expected, expectedHint)
-        for item in items where seenKeys.insert(item.key).inserted {
-            merged.append(item)
+        for item in items {
+            if seenKeys.insert(item.key).inserted {
+                merged.append(item)
+            } else if let i = merged.firstIndex(where: { $0.key == item.key }) {
+                // Same file from two surfaces: metadata-proved
+                // category wins over a hint-stamped copy, whichever
+                // arrived first. Never downgrade.
+                merged[i].category = merged[i].category.merged(with: item.category)
+                if merged[i].productType.isEmpty {
+                    merged[i].productType = item.productType
+                }
+                if merged[i].thumbUrl.isEmpty { merged[i].thumbUrl = item.thumbUrl }
+                if merged[i].username.isEmpty { merged[i].username = item.username }
+            }
         }
         pending -= 1
         let complete = usableCount >= expected && usableCount > 0

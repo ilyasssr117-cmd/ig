@@ -28,7 +28,9 @@ struct IGDLApp: App {
 
 struct RootView: View {
     @ObservedObject private var state = AppState.shared
-    @ObservedObject private var downloads = DownloadManager.shared
+    // DownloadManager is NOT observed here: progress updates
+    // would re-render every page. Only the badge view below
+    // observes it, so a downloading file never delays a tap.
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -50,10 +52,25 @@ struct RootView: View {
                     .opacity(state.tab == .settings ? 1 : 0)
                     .allowsHitTesting(state.tab == .settings)
             }
-            Dock(tab: $state.tab, libraryBadge: downloads.activeCount)
-                .padding(.horizontal, 16)
+            DockWithBadge(tab: $state.tab)
+                .frame(maxWidth: 380)
+                .padding(.horizontal, 20)
                 .padding(.bottom, 10)
+                // Dart dockBottomGap = safeBottom - 4 from the
+                // screen edge; SwiftUI lays out above the safe
+                // area, so shift down to the same visual gap.
+                .offset(y: 14)
             ToastView()
         }
+    }
+}
+
+/// Dock + active-download badge. Isolated observer so progress
+/// ticks re-render only the dock, never the pages behind it.
+private struct DockWithBadge: View {
+    @Binding var tab: IgdlTab
+    @ObservedObject private var downloads = DownloadManager.shared
+    var body: some View {
+        Dock(tab: $tab, libraryBadge: downloads.activeCount)
     }
 }

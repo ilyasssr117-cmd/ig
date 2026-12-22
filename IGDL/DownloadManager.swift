@@ -116,8 +116,29 @@ final class DownloadManager: NSObject, ObservableObject {
         let file = destination(for: job)
         update(id) { $0.fileURL = file }
 
+        // Same file already downloaded under a weaker category
+        // (a reel saved as a post before the fix): move it into
+        // the right folder instead of downloading a duplicate
+        // and leaving the misclassified copy behind.
+        if !verifiedOnDisk(file) {
+            for other in MediaCategory.allCases
+            where other.rank < job.item.category.rank {
+                let old = libraryRoot()
+                    .appendingPathComponent(other.rawValue, isDirectory: true)
+                    .appendingPathComponent(
+                        job.item.username.isEmpty ? "posts" : job.item.username,
+                        isDirectory: true)
+                    .appendingPathComponent(file.lastPathComponent)
+                if verifiedOnDisk(old) {
+                    try? FileManager.default.moveItem(at: old, to: file)
+                    break
+                }
+            }
+        }
+
         // Skip existing only when it really is on disk.
         if verifiedOnDisk(file) {
+            recordInIndex(file: file, item: job.item, source: "download")
             update(id) { $0.state = .skipped; $0.progress = 1 }
             Store.shared.downloadsChanged()
             pump()
@@ -154,6 +175,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 update(id) { $0.state = .saving }
                 _ = await Self.saveToPhotos(file, isVideo: job.item.isVideo)
             }
+            recordInIndex(file: file, item: job.item, source: "download")
             update(id) { $0.state = .done; $0.progress = 1 }
             Store.shared.downloadsChanged()
         } catch {
@@ -183,32 +205,32 @@ final class DownloadManager: NSObject, ObservableObject {
             }
             return await performSave(file, isVideo: isVideo, album: nil)
         }
-        let album = fetchOrCreateAlbum(named: "IGDL")
+        let album = await fetchOrCreateAlbum(named: "IGDL")
         return await performSave(file, isVideo: isVideo, album: album)
     }
 
-    private static func fetchOrCreateAlbum(named name: String) -> PHAssetCollection? {
+    /// Async: the old version blocked on a semaphore, and its
+    /// caller runs on the main actor — a frozen UI on first save.
+    private static func fetchOrCreateAlbum(
+        named name: String) async -> PHAssetCollection? {
         let options = PHFetchOptions()
         options.predicate = NSPredicate(format: "title = %@", name)
         if let existing = PHAssetCollection.fetchAssetCollections(
             with: .album, subtype: .any, options: options).firstObject {
             return existing
         }
-        var created: PHAssetCollection?
-        let semaphore = DispatchSemaphore(value: 0)
-        PHPhotoLibrary.shared().performChanges({
-            let request = PHAssetCollectionChangeRequest
-                .creationRequestForAssetCollection(withTitle: name)
-            _ = request.placeholderForCreatedAssetCollection
-        }) { success, _ in
-            if success {
-                created = PHAssetCollection.fetchAssetCollections(
-                    with: .album, subtype: .any, options: options).firstObject
+        let created = await withCheckedContinuation { cont in
+            PHPhotoLibrary.shared().performChanges({
+                let request = PHAssetCollectionChangeRequest
+                    .creationRequestForAssetCollection(withTitle: name)
+                _ = request.placeholderForCreatedAssetCollection
+            }) { success, _ in
+                cont.resume(returning: success)
             }
-            semaphore.signal()
         }
-        semaphore.wait()
-        return created
+        guard created else { return nil }
+        return PHAssetCollection.fetchAssetCollections(
+            with: .album, subtype: .any, options: options).firstObject
     }
 
     private static func performSave(_ file: URL, isVideo: Bool,
@@ -241,7 +263,13 @@ extension DownloadManager: URLSessionDownloadDelegate {
         let progress = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
         let taskId = downloadTask.taskIdentifier
         Task { @MainActor in
-            guard let jobId = jobByTask[taskId] else { return }
+            guard let jobId = jobByTask[taskId],
+                  let current = jobs.first(where: { $0.id == jobId })?.progress,
+                  // Throttle: URLSession reports every chunk; each
+                  // update re-renders observers. 2% steps are
+                  // plenty for a progress bar and keep taps instant.
+                  progress >= 1 || abs(progress - current) >= 0.02
+            else { return }
             update(jobId) { $0.progress = progress }
         }
     }

@@ -136,13 +136,20 @@ extension Engine {
             if !validShortcode(code) { continue }
             let mediaType = safeInt(node["media_type"])
             let isCarousel = mediaType == 8 || jArr(node["carousel_media"]) != nil
-            let isClip = reels || jStr(node["product_type"]) == "clips"
+            // Reel = clips/igtv product type, _reel, or the reels
+            // tab itself. A feed video (media_type 2) without that
+            // metadata is a post video, not a reel.
+            let productType = jStr(node["product_type"])
+            let isClip = !isCarousel
+                && (reels || productType == "clips" || productType == "igtv"
+                    || (node["_reel"] as? Bool) == true)
             let isVideo = isClip || mediaType == 2
                 || (node["is_video"] as? Bool) == true
-                || jStr(node["product_type"]) == "igtv"
             var direct: [MediaItem] = []
             var seen = Set<String>()
-            collectMedia(node, into: &direct, seen: &seen, route: "profile_grid")
+            collectMedia(node, into: &direct, seen: &seen,
+                         route: "profile_grid",
+                         hint: isClip ? .reels : .posts)
             // A poster-only node must not count as resolved media.
             let usable = direct.filter { isCarousel || $0.isVideo == isVideo }
             let thumb = {
@@ -435,7 +442,7 @@ extension Engine {
             "stories", "https://www.instagram.com/stories/\(username)/",
             kind: "page") {
             harvestPreloaders(page)
-            let items = itemsFromHtml(page, route: "stories")
+            let items = itemsFromHtml(page, route: "stories", hint: .stories)
             if !items.isEmpty {
                 return items.map {
                     $0.with(username: username, category: .stories)
@@ -473,7 +480,8 @@ extension Engine {
             kind: "page") {
             harvestPreloaders(page)
             for blob in extractJsonBlobs(page) {
-                collectMedia(blob, into: &items, seen: &seen, route: "highlights")
+                collectMedia(blob, into: &items, seen: &seen,
+                             route: "highlights", hint: .stories)
             }
             if items.isEmpty {
                 for (name, value) in harvestedSnapshot()
@@ -481,7 +489,8 @@ extension Engine {
                     if let data = try? await graphqlPost(
                         "highlights", "/api/graphql", value.0, name, value.1) {
                         collectMedia(data["data"] ?? data, into: &items,
-                                     seen: &seen, route: "highlights")
+                                     seen: &seen, route: "highlights",
+                                     hint: .stories)
                     }
                     break
                 }

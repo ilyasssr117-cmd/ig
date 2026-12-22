@@ -20,6 +20,25 @@ enum MediaCategory: String, CaseIterable {
         case .stories: return "Stories"
         }
     }
+
+    /// Evidence strength. A story/highlight source beats reel
+    /// metadata, which beats the default post. Retagging is
+    /// upgrade-only: a caller with a weaker guess (a /p/ link, a
+    /// timeline node without product_type) can never downgrade an
+    /// item the payload already proved is a reel or a story.
+    /// Every reel is a video, but not every video is a reel —
+    /// kind/extension never decide this, only source metadata.
+    var rank: Int {
+        switch self {
+        case .posts: return 0
+        case .reels: return 1
+        case .stories: return 2
+        }
+    }
+
+    func merged(with other: MediaCategory) -> MediaCategory {
+        other.rank > rank ? other : self
+    }
 }
 
 struct MediaItem: Identifiable, Hashable {
@@ -34,6 +53,9 @@ struct MediaItem: Identifiable, Hashable {
     /// Which surface produced this item. Internal only, never shown.
     var route: String = ""
     var takenAt: Int = 0
+    /// Source metadata ("clips" / "igtv" / "feed" / ...), kept so
+    /// the library index can prove why a file sits in its folder.
+    var productType: String = ""
     var category: MediaCategory = .posts
 
     var id: String { key }
@@ -55,9 +77,9 @@ struct MediaItem: Identifiable, Hashable {
     func with(username: String? = nil, shortcode: String? = nil,
               category: MediaCategory? = nil, thumbUrl: String? = nil) -> MediaItem {
         var copy = self
-        if let username { copy.username = username }
-        if let shortcode { copy.shortcode = shortcode }
-        if let category { copy.category = category }
+        if let username, !username.isEmpty { copy.username = username }
+        if let shortcode, !shortcode.isEmpty { copy.shortcode = shortcode }
+        if let category { copy.category = copy.category.merged(with: category) }
         if let thumbUrl, copy.thumbUrl.isEmpty { copy.thumbUrl = thumbUrl }
         return copy
     }

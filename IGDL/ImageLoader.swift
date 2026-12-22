@@ -52,7 +52,10 @@ final class ImageLoader {
             lock.unlock()
             return await existing.value
         }
-        let task = Task<UIImage?, Never> { [session] in
+        // Detached: callers run on the main actor, and an
+        // inherited-actor Task would decode on the main thread,
+        // stalling taps while grids fill in.
+        let task = Task.detached(priority: .userInitiated) { [session] in
             guard let url = URL(string: urlString) else { return nil }
             var request = URLRequest(url: url)
             for (k, v) in Self.cdnHeaders {
@@ -83,6 +86,7 @@ final class ImageLoader {
               let source = CGImageSourceCreateWithData(data as CFData, nil)
         else { return UIImage(data: data) }
         let options: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixel,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -94,8 +98,23 @@ final class ImageLoader {
     }
 
     func prefetch(_ urls: [String], maxPixel: Int) {
-        for url in urls where !url.isEmpty {
-            Task(priority: .utility) { _ = await loadOne(url, maxPixel: maxPixel) }
+        // Capped: a whole grid at once would compete with the
+        // visible thumbs and any playing video.
+        let pending = urls.filter { !$0.isEmpty }
+        Task(priority: .utility) {
+            var index = 0
+            await withTaskGroup(of: Void.self) { group in
+                func enqueue() {
+                    guard index < pending.count else { return }
+                    let url = pending[index]
+                    index += 1
+                    group.addTask(priority: .utility) {
+                        _ = await self.loadOne(url, maxPixel: maxPixel)
+                    }
+                }
+                for _ in 0..<4 { enqueue() }
+                for await _ in group { enqueue() }
+            }
         }
     }
 }
@@ -113,6 +132,10 @@ struct RemoteImage: View {
         self.candidates = url.isEmpty ? [] : [url]
         self.maxPixel = maxPixel
         self.contentMode = contentMode
+        // Cached image paints on the first frame, no placeholder
+        // flash and no task round-trip.
+        _image = State(initialValue: url.isEmpty ? nil
+                       : ImageLoader.shared.cached(url, maxPixel: maxPixel))
     }
 
     init(candidates: [String], maxPixel: Int = 600,
@@ -120,6 +143,9 @@ struct RemoteImage: View {
         self.candidates = candidates
         self.maxPixel = maxPixel
         self.contentMode = contentMode
+        _image = State(initialValue: candidates.lazy
+            .compactMap { ImageLoader.shared.cached($0, maxPixel: maxPixel) }
+            .first)
     }
 
     var body: some View {

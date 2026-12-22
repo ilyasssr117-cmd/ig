@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Settings, kept short: Photos saving (off by default), look,
-/// storage. Nothing else.
+/// Settings, Dart settings_page.dart: largeTitle, spacing 22,
+/// GroupCards spacing 14, GroupRows, switch track redDark,
+/// Downloads detail as caption under the label.
 struct SettingsView: View {
     @ObservedObject private var store = Store.shared
     @State private var files: [LibraryFile] = []
@@ -10,46 +11,40 @@ struct SettingsView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                Text("Settings")
-                    .font(.system(size: 34, weight: .bold))
-                    .foregroundColor(Theme.text)
+                Text("Settings").largeTitleStyle()
                 Spacer().frame(height: 22)
 
-                card {
+                GroupCard {
                     toggleRow(icon: "photo.on.rectangle",
                               label: "Also save to Photos",
                               value: $store.saveToPhotos, divider: false)
                 }
                 Spacer().frame(height: 14)
-                card {
+                GroupCard {
                     toggleRow(icon: "moon.fill", label: "Dark",
                               value: $store.dark)
                     toggleRow(icon: "sparkles", label: "Glass",
                               value: $store.glass, divider: false)
                 }
                 Spacer().frame(height: 14)
-                card {
-                    row(icon: "folder.fill", label: "Downloads",
+                GroupCard {
+                    GroupRow(
+                        icon: "folder.fill", label: "Downloads",
                         detail: "\(files.count) · \(fmtBytes(files.reduce(0) { $0 + $1.size }))")
-                    Button {
-                        confirmDelete = true
-                    } label: {
-                        row(icon: "trash.fill", label: "Delete all",
-                            danger: true, divider: false)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(files.isEmpty)
-                    .opacity(files.isEmpty ? 0.45 : 1)
+                    GroupRow(icon: "trash.fill", label: "Delete all",
+                             danger: true, divider: false,
+                             action: files.isEmpty ? nil
+                                 : { confirmDelete = true })
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Theme.margin)
             .padding(.top, 18)
-            .padding(.bottom, Theme.dockInset)
+            .padding(.bottom, Theme.pageBottom)
         }
         .background(Theme.bg)
-        .onAppear { files = scanLibrary() }
+        .task { files = await scanLibraryAsync() }
         .onChange(of: store.downloadsVersion) { _ in
-            files = scanLibrary()
+            Task { files = await scanLibraryAsync() }
         }
         .alert("Delete all downloads?", isPresented: $confirmDelete) {
             Button("Cancel", role: .cancel) {}
@@ -57,78 +52,27 @@ struct SettingsView: View {
         }
     }
 
-    private func card<Content: View>(
-        @ViewBuilder content: () -> Content) -> some View {
-        VStack(spacing: 0) { content() }
-            .background(Theme.surface)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-    }
-
     private func toggleRow(icon: String, label: String,
                            value: Binding<Bool>,
                            divider: Bool = true) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                iconBox(icon)
-                Text(label)
-                    .font(.system(size: 16))
-                    .foregroundColor(Theme.text)
-                Spacer()
-                Toggle("", isOn: value)
-                    .labelsHidden()
-                    .tint(Theme.redDark)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            if divider {
-                Divider().background(Theme.line).padding(.leading, 58)
-            }
+        GroupRow(icon: icon, label: label, divider: divider) {
+            Toggle("", isOn: value)
+                .labelsHidden()
+                .tint(Theme.redDark)
         }
-    }
-
-    private func row(icon: String, label: String, detail: String = "",
-                     danger: Bool = false, divider: Bool = true) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                iconBox(icon, danger: danger)
-                Text(label)
-                    .font(.system(size: 16))
-                    .foregroundColor(danger ? Theme.red : Theme.text)
-                Spacer()
-                if !detail.isEmpty {
-                    Text(detail)
-                        .foregroundColor(Theme.sub)
-                        .font(.system(size: 15))
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            if divider {
-                Divider().background(Theme.line).padding(.leading, 58)
-            }
-        }
-        .contentShape(Rectangle())
-    }
-
-    private func iconBox(_ icon: String, danger: Bool = false) -> some View {
-        Image(systemName: icon)
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundColor(danger ? Theme.red : Theme.text)
-            .frame(width: 32, height: 32)
-            .background(Theme.fill)
-            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 
     private func deleteAll() {
-        let root = libraryRoot()
-        if let entries = try? FileManager.default.contentsOfDirectory(
-            at: root, includingPropertiesForKeys: nil) {
-            for entry in entries {
-                try? FileManager.default.removeItem(at: entry)
+        Task.detached(priority: .userInitiated) {
+            let root = libraryRoot()
+            if let entries = try? FileManager.default.contentsOfDirectory(
+                at: root, includingPropertiesForKeys: nil) {
+                for entry in entries {
+                    try? FileManager.default.removeItem(at: entry)
+                }
             }
+            Store.shared.downloadsChanged()
         }
-        Store.shared.downloadsChanged()
-        files = scanLibrary()
         ToastCenter.shared.show("Deleted")
     }
 }

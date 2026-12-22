@@ -1,27 +1,47 @@
-import AVKit
+import AVFoundation
+import ImageIO
 import SwiftUI
+import UIKit
 
 /// What a preview needs. Opens instantly with the poster; media
 /// either arrives already resolved (direct grid items) or is
 /// resolved in the background while the poster is on screen.
+/// `category` is the tapped context (reels tab, story, post) so
+/// cached items can be upgrade-retagged, never downgraded.
 struct PreviewRequest: Identifiable {
     let id = UUID()
-    /// Identity of the tapped post. A new tap is a new request, so
-    /// a preview can never show the previous post.
     var shortcode: String = ""
     var title: String = ""
     var posterUrl: String = ""
     var items: [MediaItem] = []
     var startIndex: Int = 0
-    /// Background resolve when items are not known yet.
+    var category: MediaCategory = .posts
     var resolve: (() async -> [MediaItem])? = nil
 }
 
+/// Remote preview, Dart media_preview.dart: black, swipe pages,
+/// top row inset 12 (round back 38 black 0.4 icon 20, spacing
+/// 10, title 16 w600, count white70), bottom buttons inset 16,
+/// bottom safe+16, RedButton + SoftButton spacing 8.
+/// Video is a plain AVPlayerLayer — no AVKit chrome — so a tap
+/// on the media toggles play/pause and can never swallow the
+/// back button. Back keeps its 38 visual circle but its hit
+/// target is 44.
 struct PreviewView: View {
     var request: PreviewRequest
     @Environment(\.dismiss) private var dismiss
-    @State private var items: [MediaItem] = []
-    @State private var index: Int = 0
+    @State private var items: [MediaItem]
+    @State private var index: Int
+
+    init(request: PreviewRequest) {
+        self.request = request
+        // Direct previews render on frame one, no poster swap.
+        _items = State(initialValue: request.items.map {
+            $0.with(category: request.category)
+        })
+        _index = State(initialValue: min(
+            request.startIndex, max(0, request.items.count - 1)))
+    }
     @State private var loading = false
     @State private var downloading = false
 
@@ -29,17 +49,17 @@ struct PreviewView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if items.isEmpty {
-                // Instant poster while resolving — never a blank wait.
                 RemoteImage(request.posterUrl, maxPixel: 1200,
                             contentMode: .fit)
                     .ignoresSafeArea()
                 if loading {
-                    ProgressView().tint(.white).scaleEffect(1.3)
+                    ProgressView().tint(.white)
                 }
             } else {
                 TabView(selection: $index) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { pair in
-                        MediaPage(item: pair.element)
+                        MediaPage(item: pair.element,
+                                  isCurrent: pair.offset == index)
                             .tag(pair.offset)
                     }
                 }
@@ -47,7 +67,7 @@ struct PreviewView: View {
                 .ignoresSafeArea()
             }
 
-            VStack {
+            VStack(spacing: 0) {
                 HStack(spacing: 10) {
                     RoundButton(icon: "chevron.left") { dismiss() }
                     Text(request.title)
@@ -58,14 +78,16 @@ struct PreviewView: View {
                     if items.count > 1 {
                         Text("\(index + 1)/\(items.count)")
                             .foregroundColor(.white.opacity(0.7))
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 14))
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
+                .padding(.horizontal, 12)
+                .background(Color.black.opacity(0.001))
+                .contentShape(Rectangle())
+                .onTapGesture {}
                 Spacer()
                 if !items.isEmpty {
-                    VStack(spacing: 8) {
+                    VStack(alignment: .center, spacing: 8) {
                         RedButton(
                             label: downloading ? "Downloading…" : "Download",
                             icon: "arrow.down.circle.fill",
@@ -75,34 +97,41 @@ struct PreviewView: View {
                         }
                         if items.count > 1 {
                             SoftButton(label: "Download all (\(items.count))",
-                                       enabled: !downloading) {
+                                       enabled: !downloading,
+                                       expand: false) {
                                 download(items)
                             }
                         }
                     }
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 18)
+                    .padding(.bottom, 16)
+                    .background(Color.black.opacity(0.001))
+                    .contentShape(Rectangle())
+                    .onTapGesture {}
                 }
             }
         }
         .task(id: request.id) {
-            items = request.items
-            index = min(request.startIndex, max(0, items.count - 1))
             if items.isEmpty, !request.shortcode.isEmpty,
                let cached = ResolvedCache.shared.get(request.shortcode) {
-                items = cached
+                // Upgrade-only: a post opened from the reels tab
+                // downloads as a reel even if it was first
+                // resolved from the posts grid, and vice versa a
+                // metadata-proved reel is never downgraded.
+                items = cached.map { $0.with(category: request.category) }
             }
             if items.isEmpty, let resolve = request.resolve {
                 loading = true
                 let resolved = await resolve()
-                // Stale-result guard: only the still-visible
-                // preview for this exact post may take the result.
                 guard !Task.isCancelled else { return }
                 loading = false
-                if !request.shortcode.isEmpty && !resolved.isEmpty {
-                    ResolvedCache.shared.set(request.shortcode, resolved)
+                let tagged = resolved.map {
+                    $0.with(category: request.category)
                 }
-                items = resolved
+                if !request.shortcode.isEmpty && !tagged.isEmpty {
+                    ResolvedCache.shared.set(request.shortcode, tagged)
+                }
+                items = tagged
                 if items.isEmpty {
                     ToastCenter.shared.show("Could not open this.")
                     dismiss()
@@ -124,7 +153,6 @@ struct PreviewView: View {
                 return selection.count > 1 ? "\(base)_\(i + 1)" : base
             }
             downloading = false
-            // "Saved" only for files verified on disk.
             let saved = jobs.filter { $0.savedVerified }.count
             if saved == jobs.count && saved > 0 {
                 ToastCenter.shared.show("Saved to Library")
@@ -138,16 +166,19 @@ struct PreviewView: View {
     }
 }
 
+/// 38 visual circle, black 0.4, icon 20 — 44 hit target.
 private struct RoundButton: View {
     var icon: String
     var action: () -> Void
     var body: some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 20, weight: .semibold))
                 .foregroundColor(.white)
                 .frame(width: 38, height: 38)
                 .background(Color.black.opacity(0.4), in: Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
     }
@@ -155,19 +186,22 @@ private struct RoundButton: View {
 
 private struct MediaPage: View {
     var item: MediaItem
+    var isCurrent: Bool
 
     var body: some View {
         if item.isVideo {
-            VideoPage(urlString: item.url, posterUrl: item.thumbUrl)
+            VideoPage(urlString: item.url, posterUrl: item.thumbUrl,
+                      isCurrent: isCurrent)
         } else {
             ZoomableImage(candidates: [item.url, item.thumbUrl]
-                .filter { !$0.isEmpty })
+                .filter { !$0.isEmpty }, maxScale: 4)
         }
     }
 }
 
 private struct ZoomableImage: View {
     var candidates: [String]
+    var maxScale: CGFloat = 4
     @State private var image: UIImage?
     @State private var scale: CGFloat = 1
     @State private var lastScale: CGFloat = 1
@@ -176,7 +210,6 @@ private struct ZoomableImage: View {
 
     var body: some View {
         ZStack {
-            // Poster/thumbnail first, full image swaps in.
             RemoteImage(candidates: Array(candidates.reversed()),
                         maxPixel: 800, contentMode: .fit)
             if let image {
@@ -188,14 +221,14 @@ private struct ZoomableImage: View {
                     .gesture(
                         MagnificationGesture()
                             .onChanged { value in
-                                scale = min(max(lastScale * value, 1), 4)
+                                scale = min(max(lastScale * value, 1), maxScale)
                             }
                             .onEnded { _ in
                                 lastScale = scale
                                 if scale <= 1 { offset = .zero; lastOffset = .zero }
                             })
                     .simultaneousGesture(
-                        DragGesture()
+                        DragGesture(minimumDistance: 12)
                             .onChanged { value in
                                 guard scale > 1 else { return }
                                 offset = CGSize(
@@ -218,24 +251,63 @@ private struct ZoomableImage: View {
     }
 }
 
+// MARK: - Video (plain layer, Dart tap-to-toggle, looping)
+
+/// AVPlayerLayer host. No AVKit controls, no tap interception
+/// beyond the explicit toggle the parent installs.
+private struct PlayerLayerView: UIViewRepresentable {
+    var player: AVPlayer
+    func makeUIView(context: Context) -> PlayerUIView {
+        let view = PlayerUIView()
+        view.playerLayer.player = player
+        view.playerLayer.videoGravity = .resizeAspect
+        view.backgroundColor = .black
+        return view
+    }
+    func updateUIView(_ view: PlayerUIView, context: Context) {
+        if view.playerLayer.player !== player {
+            view.playerLayer.player = player
+        }
+    }
+}
+
+private final class PlayerUIView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+}
+
 private struct VideoPage: View {
     var urlString: String
     var posterUrl: String
+    var isCurrent: Bool
     @State private var player: AVPlayer?
     @State private var ready = false
+    @State private var playing = false
 
     var body: some View {
         ZStack {
-            if !posterUrl.isEmpty {
+            Color.black
+            if !posterUrl.isEmpty && !ready {
                 RemoteImage(posterUrl, maxPixel: 1200, contentMode: .fit)
             }
             if let player {
-                VideoPlayer(player: player)
+                PlayerLayerView(player: player)
                     .opacity(ready ? 1 : 0)
             }
             if !ready {
                 ProgressView().tint(.white)
+            } else if !playing {
+                Image(systemName: "play.circle.fill")
+                    .font(.system(size: 64))
+                    .foregroundColor(.white)
+                    .allowsHitTesting(false)
             }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard let player, ready else { return }
+            if playing { player.pause() } else { player.play() }
+            playing.toggle()
         }
         .task(id: urlString) {
             guard let url = URL(string: urlString) else { return }
@@ -244,23 +316,48 @@ private struct VideoPage: View {
             ])
             let item = AVPlayerItem(asset: asset)
             let newPlayer = AVPlayer(playerItem: item)
-            newPlayer.isMuted = false
+            newPlayer.actionAtItemEnd = .none
             player = newPlayer
-            // Poster stays until the first frame can play.
+            let loop = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime, object: item,
+                queue: .main) { _ in
+                newPlayer.seek(to: .zero)
+                newPlayer.play()
+            }
             for _ in 0..<100 {
-                if item.status == .readyToPlay { break }
-                if item.status == .failed { break }
+                if item.status == .readyToPlay || item.status == .failed {
+                    break
+                }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             ready = item.status == .readyToPlay
-            if ready { newPlayer.play() }
+            if ready && isCurrent {
+                newPlayer.play()
+                playing = true
+            }
+            // Keep the observer alive for the page's lifetime;
+            // removed when the task is cancelled on disappear.
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            NotificationCenter.default.removeObserver(loop)
+        }
+        .onChange(of: isCurrent) { current in
+            guard let player, ready else { return }
+            if current {
+                player.play()
+                playing = true
+            } else {
+                player.pause()
+                playing = false
+            }
         }
         .onDisappear {
-            // Tear the player down so players never leak or stack.
             player?.pause()
             player?.replaceCurrentItem(with: nil)
             player = nil
             ready = false
+            playing = false
         }
     }
 }
@@ -279,47 +376,180 @@ final class ResolvedCache {
     func set(_ shortcode: String, _ items: [MediaItem]) {
         lock.lock(); defer { lock.unlock() }
         if store.count > 200 { store.removeAll() }
-        store[shortcode] = items
+        // Upgrade-only merge with what is already cached.
+        if let existing = store[shortcode] {
+            store[shortcode] = items.map { item in
+                guard let old = existing.first(where: { $0.key == item.key })
+                else { return item }
+                return item.with(category: old.category)
+            }
+        } else {
+            store[shortcode] = items
+        }
     }
 }
 
-// MARK: - Local library preview
+// MARK: - Local library preview (Dart preview_page.dart)
 
+/// Tap media toggles controls. Top safe+10, inset 16: glass
+/// icon buttons (radius 20, padding 9, icon 19, 44 hit),
+/// spacing 12, filename 15 w600, detail 12 white 0.65,
+/// spacing 10 between share/save. Video glass scrubber
+/// radius 24, padding 14/10, bottom safe+18: play 24,
+/// spacing 10, times 12, red slider. Image zoom max 5,
+/// decoded off the main thread.
 struct LocalPreviewView: View {
     var file: LibraryFile
     @Environment(\.dismiss) private var dismiss
     @State private var showShare = false
+    @State private var showControls = true
+    @State private var player: AVPlayer?
+    @State private var playing = false
+    @State private var position: Double = 0
+    @State private var duration: Double = 0
+    @State private var scrubbing = false
+    @State private var image: UIImage?
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            if file.isVideo {
-                LocalVideoPage(url: file.url)
-                    .ignoresSafeArea()
-            } else if let image = UIImage(contentsOfFile: file.url.path) {
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-            }
-            VStack {
-                HStack(spacing: 10) {
-                    RoundButton(icon: "chevron.left") { dismiss() }
-                    Text(file.username.isEmpty ? "" : "@\(file.username)")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    Spacer()
-                    RoundButton(icon: "square.and.arrow.up") { showShare = true }
-                    RoundButton(icon: "photo.on.rectangle") { saveToPhotos() }
+            Group {
+                if file.isVideo {
+                    if let player {
+                        PlayerLayerView(player: player)
+                    } else {
+                        ProgressView().tint(Theme.red)
+                    }
+                } else if let image {
+                    ZoomableLocalImage(image: image)
+                } else {
+                    ProgressView().tint(.white)
                 }
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-                Spacer()
+            }
+            .ignoresSafeArea()
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(Theme.normal) { showControls.toggle() }
+            }
+
+            if showControls {
+                VStack(spacing: 0) {
+                    HStack(spacing: 0) {
+                        glassIcon("chevron.left") { dismiss() }
+                        Spacer().frame(width: 12)
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(file.name)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Text("\(file.username.isEmpty ? file.category.rawValue : file.username) · \(fmtBytes(file.size))")
+                                .font(.system(size: 12))
+                                .foregroundColor(.white.opacity(0.65))
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        glassIcon("square.and.arrow.up") { showShare = true }
+                        Spacer().frame(width: 10)
+                        glassIcon("photo.on.rectangle") { saveToPhotos() }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    Spacer()
+                    if file.isVideo {
+                        scrubber
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 18)
+                    }
+                }
+                .transition(.opacity)
             }
         }
         .sheet(isPresented: $showShare) {
             ShareSheet(items: [file.url])
         }
+        .task(id: file.id) {
+            if file.isVideo {
+                let newPlayer = AVPlayer(url: file.url)
+                player = newPlayer
+                newPlayer.play()
+                playing = true
+                while !Task.isCancelled {
+                    if let item = newPlayer.currentItem {
+                        let d = item.duration.seconds
+                        if d.isFinite && d > 0 { duration = d }
+                        if !scrubbing {
+                            position = newPlayer.currentTime().seconds
+                        }
+                        playing = newPlayer.rate > 0
+                    }
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+            } else {
+                image = await Self.loadImage(file.url)
+            }
+        }
+        .onDisappear {
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
+            player = nil
+        }
+    }
+
+    private var scrubber: some View {
+        HStack(spacing: 10) {
+            Button {
+                guard let player else { return }
+                if playing { player.pause() } else { player.play() }
+                playing.toggle()
+                hapticLight()
+            } label: {
+                Image(systemName: playing ? "pause.fill" : "play.fill")
+                    .font(.system(size: 24))
+                    .foregroundColor(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressStyle())
+            Text(fmtTime(position))
+                .font(.system(size: 12)).foregroundColor(.white)
+            Slider(
+                value: Binding(
+                    get: { duration > 0 ? position / duration : 0 },
+                    set: { fraction in
+                        guard duration > 0, let player else { return }
+                        position = fraction * duration
+                        player.seek(to: CMTime(seconds: position,
+                                               preferredTimescale: 600))
+                    }),
+                in: 0...1,
+                onEditingChanged: { editing in scrubbing = editing })
+                .tint(Theme.red)
+            Text(fmtTime(duration))
+                .font(.system(size: 12)).foregroundColor(.white)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background { GlassBackground(radius: 24) }
+    }
+
+    private func glassIcon(_ icon: String,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 19))
+                .foregroundColor(.white)
+                .padding(9)
+                .background { GlassBackground(radius: 20) }
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+    }
+
+    private func fmtTime(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let total = Int(seconds)
+        return "\(total / 60):\(String(format: "%02d", total % 60))"
     }
 
     private func saveToPhotos() {
@@ -329,30 +559,57 @@ struct LocalPreviewView: View {
             ToastCenter.shared.show(ok ? "Saved to Photos" : "Could not save.")
         }
     }
+
+    /// Downsampled decode off the main thread — the old
+    /// UIImage(contentsOfFile:) in body froze the tap that
+    /// opened the preview.
+    private static func loadImage(_ url: URL) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: url),
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let cg = CGImageSourceCreateThumbnailAtIndex(
+                    source, 0,
+                    [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                     kCGImageSourceThumbnailMaxPixelSize: 2048,
+                     kCGImageSourceCreateThumbnailWithTransform: true]
+                        as CFDictionary)
+            else { return nil }
+            return UIImage(cgImage: cg)
+        }.value
+    }
 }
 
-private struct LocalVideoPage: View {
-    var url: URL
-    @State private var player: AVPlayer?
+private struct ZoomableLocalImage: View {
+    var image: UIImage
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
 
     var body: some View {
-        Group {
-            if let player {
-                VideoPlayer(player: player)
-            } else {
-                Color.black
-            }
-        }
-        .task(id: url) {
-            let newPlayer = AVPlayer(url: url)
-            player = newPlayer
-            newPlayer.play()
-        }
-        .onDisappear {
-            player?.pause()
-            player?.replaceCurrentItem(with: nil)
-            player = nil
-        }
+        Image(uiImage: image)
+            .resizable()
+            .aspectRatio(contentMode: .fit)
+            .scaleEffect(scale)
+            .offset(offset)
+            .gesture(
+                MagnificationGesture()
+                    .onChanged { value in
+                        scale = min(max(lastScale * value, 1), 5)
+                    }
+                    .onEnded { _ in
+                        lastScale = scale
+                        if scale <= 1 { offset = .zero; lastOffset = .zero }
+                    })
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in
+                        guard scale > 1 else { return }
+                        offset = CGSize(
+                            width: lastOffset.width + value.translation.width,
+                            height: lastOffset.height + value.translation.height)
+                    }
+                    .onEnded { _ in lastOffset = offset })
     }
 }
 

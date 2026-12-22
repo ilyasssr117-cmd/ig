@@ -51,11 +51,21 @@ final class Store: ObservableObject {
         done[username.lowercased()]?.contains(shortcode) ?? false
     }
 
+    private var doneSaveTask: Task<Void, Never>?
+
     func markDone(_ username: String, _ shortcode: String) {
         done[username.lowercased(), default: []].insert(shortcode)
-        if let data = try? JSONEncoder().encode(
-            done.mapValues { Array($0) }) {
-            defaults.set(data, forKey: "bulkDone")
+        // Debounced: encoding the whole dict per post in a bulk
+        // loop is main-thread work that grows with history.
+        doneSaveTask?.cancel()
+        doneSaveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            let snapshot = self.done.mapValues { Array($0) }
+            let data = await Task.detached(priority: .utility) {
+                try? JSONEncoder().encode(snapshot)
+            }.value
+            if let data { self.defaults.set(data, forKey: "bulkDone") }
         }
     }
 }
@@ -140,4 +150,222 @@ func scanLibrary() -> [LibraryFile] {
 func verifiedOnDisk(_ url: URL) -> Bool {
     let values = try? url.resourceValues(forKeys: [.fileSizeKey])
     return (values?.fileSize ?? 0) > 0
+}
+
+// MARK: - Library index + legacy migration
+//
+// Folder name is the category Library shows. The index is the
+// audit trail: why each file sits in its folder (shortcode,
+// product_type, source), so classification never has to be
+// guessed from kind/extension again. It lives at
+// IGDL/.igdl-index.json; scanLibrary skips hidden/non-media
+// files, so it never appears in the grid.
+
+private let indexLock = NSLock()
+
+private func indexURL() -> URL {
+    libraryRoot().appendingPathComponent(".igdl-index.json")
+}
+
+private func readIndex() -> [String: [String: String]] {
+    guard let data = try? Data(contentsOf: indexURL()),
+          let decoded = try? JSONSerialization.jsonObject(with: data)
+            as? [String: [String: String]]
+    else { return [:] }
+    return decoded
+}
+
+private func writeIndex(_ index: [String: [String: String]]) {
+    guard let data = try? JSONSerialization.data(
+        withJSONObject: index, options: [.sortedKeys]) else { return }
+    try? data.write(to: indexURL(), options: .atomic)
+}
+
+func recordInIndex(file: URL, item: MediaItem, source: String) {
+    let root = libraryRoot().path + "/"
+    let relative = file.path.hasPrefix(root)
+        ? String(file.path.dropFirst(root.count)) : file.lastPathComponent
+    indexLock.lock()
+    var index = readIndex()
+    index[relative] = [
+        "category": item.category.rawValue,
+        "shortcode": item.shortcode,
+        "username": item.username,
+        "productType": item.productType,
+        "source": source,
+    ]
+    writeIndex(index)
+    indexLock.unlock()
+}
+
+private func recordMovedInIndex(file: URL, category: MediaCategory,
+                                shortcode: String, username: String) {
+    recordInIndex(
+        file: file,
+        item: MediaItem(kind: .video, url: "", shortcode: shortcode,
+                        username: username, category: category),
+        source: "migration")
+}
+
+/// Move `file` into IGDL/<category>/<username>/, keeping its
+/// name. On a name collision with an identical-size file the
+/// duplicate is dropped; otherwise a _2/_3 suffix is added.
+/// Returns the final URL, or nil when nothing moved.
+@discardableResult
+func moveLibraryFile(_ file: LibraryFile, to category: MediaCategory,
+                     username: String) -> URL? {
+    let fm = FileManager.default
+    let safeUser = username.isEmpty ? "posts" : username
+    let dir = libraryRoot()
+        .appendingPathComponent(category.rawValue, isDirectory: true)
+        .appendingPathComponent(safeUser, isDirectory: true)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    var target = dir.appendingPathComponent(file.name)
+    if target.path == file.url.path { return nil }
+    if verifiedOnDisk(target) {
+        let existing = (try? target.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? 0
+        if existing == file.size {
+            try? fm.removeItem(at: file.url)
+            return target
+        }
+        let stem = (file.name as NSString).deletingPathExtension
+        let ext = (file.name as NSString).pathExtension
+        var n = 2
+        while verifiedOnDisk(target) {
+            target = dir.appendingPathComponent("\(stem)_\(n).\(ext)")
+            n += 1
+        }
+    }
+    do {
+        try fm.moveItem(at: file.url, to: target)
+        return target
+    } catch {
+        return nil
+    }
+}
+
+/// Opportunistic correction: shortcodes just proved to be reels
+/// (reels tab / resolved product_type) move any existing Posts
+/// copy into Reels instead of leaving a misclassified duplicate.
+func reclassifyExisting(shortcodes: Set<String>, to category: MediaCategory,
+                        username: String) {
+    guard !shortcodes.isEmpty else { return }
+    var moved = 0
+    for file in scanLibrary() where file.category.rank < category.rank {
+        let stem = (file.name as NSString).deletingPathExtension
+        let base = stem.replacingOccurrences(
+            of: "_\\d+$", with: "", options: .regularExpression)
+        guard shortcodes.contains(base) || shortcodes.contains(stem)
+        else { continue }
+        let user = file.username.isEmpty ? username : file.username
+        if let target = moveLibraryFile(file, to: category, username: user) {
+            recordMovedInIndex(file: target, category: category,
+                               shortcode: base, username: user)
+            moved += 1
+        }
+    }
+    if moved > 0 { Store.shared.downloadsChanged() }
+}
+
+/// One pass over files downloaded before classification was
+/// metadata-driven. What can be proved is moved; what cannot
+/// stays in Posts — a post video is never guessed into Reels.
+///
+/// - story / highlight filename markers and the Flutter-era
+///   highlights/ folder -> Stories (no network).
+/// - Legacy flat username folders -> posts/<username>/.
+/// - Posts videos whose filename stem is a shortcode are
+///   re-resolved once; product_type clips/igtv -> Reels,
+///   anything else confirmed stays Posts and is remembered in
+///   `legacyChecked` so it is never re-asked. Failures retry on
+///   a later launch, at most 3 attempts per shortcode.
+/// - Username-stem and igdl-stem files carry no shortcode and
+///   no marker: unrecoverable from disk, left where they are.
+func migrateLegacyLibrary(engine: Engine) async -> Int {
+    var moved = 0
+    let defaults = UserDefaults.standard
+    var checked = Set(defaults.stringArray(forKey: "legacyChecked") ?? [])
+    var attempts = defaults.dictionary(forKey: "legacyAttempts")
+        as? [String: Int] ?? [:]
+
+    // Marker + legacy-flat pass (offline, instant).
+    for file in scanLibrary() {
+        let stem = (file.name as NSString).deletingPathExtension
+        let isStoryMarker = stem == "story"
+            || stem.range(of: "^story_\\d+$", options: .regularExpression) != nil
+            || stem.range(of: "^highlight_\\d+(_\\d+)?$",
+                          options: .regularExpression) != nil
+            || file.username == "highlights"
+        if isStoryMarker && file.category != .stories {
+            let user = file.username == "highlights" ? "posts" : file.username
+            if let target = moveLibraryFile(file, to: .stories, username: user) {
+                recordMovedInIndex(file: target, category: .stories,
+                                   shortcode: "", username: user)
+                moved += 1
+            }
+            continue
+        }
+        // Legacy flat folder: first component was a username, not
+        // a category. Normalise into posts/<username>/.
+        let root = libraryRoot().path + "/"
+        let relative = file.url.path.hasPrefix(root)
+            ? String(file.url.path.dropFirst(root.count)) : file.name
+        let first = relative.split(separator: "/").first.map(String.init) ?? ""
+        if MediaCategory(rawValue: first) == nil && !file.username.isEmpty {
+            if let target = moveLibraryFile(file, to: .posts,
+                                            username: file.username) {
+                recordMovedInIndex(file: target, category: .posts,
+                                   shortcode: "", username: file.username)
+                moved += 1
+            }
+        }
+    }
+
+    // Shortcode re-resolve pass for Posts videos.
+    var groups: [String: [LibraryFile]] = [:]
+    for file in scanLibrary() where file.category == .posts && file.isVideo {
+        let stem = (file.name as NSString).deletingPathExtension
+        let base = stem.replacingOccurrences(
+            of: "_\\d+$", with: "", options: .regularExpression)
+        guard base != file.username, base != "igdl",
+              base.range(of: "^[A-Za-z0-9_-]{5,}$",
+                         options: .regularExpression) != nil,
+              validShortcode(base),
+              !checked.contains(base), (attempts[base] ?? 0) < 3
+        else { continue }
+        groups[base, default: []].append(file)
+    }
+    for (code, files) in groups {
+        let result = try? await engine.resolvePost(code, hint: .posts)
+        let items = result?.items ?? []
+        if items.isEmpty {
+            attempts[code, default: 0] += 1
+            continue
+        }
+        checked.insert(code)
+        if items.contains(where: { $0.category == .reels }) {
+            for file in files {
+                if let target = moveLibraryFile(file, to: .reels,
+                                                username: file.username) {
+                    recordMovedInIndex(file: target, category: .reels,
+                                       shortcode: code,
+                                       username: file.username)
+                    moved += 1
+                }
+            }
+        }
+        // Be gentle: one resolve at a time, small gap between.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+    }
+    defaults.set(Array(checked), forKey: "legacyChecked")
+    defaults.set(attempts, forKey: "legacyAttempts")
+    if moved > 0 { Store.shared.downloadsChanged() }
+    return moved
+}
+
+/// Library scan off the main thread: file enumeration must never
+/// block a tap.
+func scanLibraryAsync() async -> [LibraryFile] {
+    await Task.detached(priority: .userInitiated) { scanLibrary() }.value
 }

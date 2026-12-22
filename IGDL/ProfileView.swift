@@ -29,7 +29,10 @@ struct ProfileView: View {
     /// timeline contained reels.
     private var grid: [GridPost] {
         if gridTab == .posts {
-            return posts.filter { !$0.isClip }
+            // Once the reels tab is known, its shortcodes leave
+            // Posts even if the timeline node lacked product_type.
+            let reelCodes = Set((reels ?? []).map { $0.shortcode })
+            return posts.filter { !$0.isClip && !reelCodes.contains($0.shortcode) }
         }
         var seen = Set<String>()
         var merged: [GridPost] = []
@@ -43,51 +46,47 @@ struct ProfileView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                Text("Bulk & more")
-                    .font(.system(size: 34, weight: .bold))
-                    .foregroundColor(Theme.text)
+                Text("Profile").largeTitleStyle()
                 Spacer().frame(height: 20)
 
-                HStack(spacing: 10) {
-                    Text("@")
-                        .foregroundColor(Theme.sub)
-                        .font(.system(size: 17, weight: .semibold))
-                    TextField("username", text: $field)
+                // Dart search row: fill radius 18, padding
+                // 16/6/6/6, field 16, Open SoftButton inside.
+                HStack(spacing: 8) {
+                    TextField("@username", text: $field)
                         .foregroundColor(Theme.text)
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 16))
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .submitLabel(.search)
                         .onSubmit { load() }
+                    SoftButton(label: loading ? "…" : "Open",
+                               enabled: !loading, expand: false) {
+                        load()
+                    }
                 }
-                .padding(.horizontal, 16)
-                .frame(height: 56)
+                .padding(.leading, 16)
+                .padding(.trailing, 6)
+                .padding(.vertical, 6)
                 .background(Theme.fill)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-
-                Spacer().frame(height: 14)
-                RedButton(label: loading ? "Loading…" : "Load profile",
-                          icon: "person.crop.circle", busy: loading) {
-                    load()
-                }
+                .clipShape(RoundedRectangle(cornerRadius: Theme.radiusCard,
+                                            style: .continuous))
 
                 if let info {
-                    Spacer().frame(height: 18)
+                    Spacer().frame(height: 22)
                     profileCard(info)
-                    Spacer().frame(height: 14)
+                    Spacer().frame(height: 16)
                     actionGrid(info)
                     if !info.isPrivate {
-                        Spacer().frame(height: 24)
+                        Spacer().frame(height: 18)
                         bulkSection(info)
-                        Spacer().frame(height: 24)
+                        Spacer().frame(height: 18)
                         Segments(values: GridTab.allCases, selected: $gridTab,
                                  labelOf: { $0.label }) { tab in
                             if tab == .reels { loadReelsIfNeeded() }
                         }
                         Spacer().frame(height: 12)
                         if grid.isEmpty && !loading {
-                            Text("Nothing here")
-                                .foregroundColor(Theme.sub)
+                            Text("Nothing here").bodyStyle()
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 30)
                         } else {
@@ -101,8 +100,6 @@ struct ProfileView: View {
                                     gridCell(post, info: info)
                                 }
                             }
-                            .clipShape(RoundedRectangle(cornerRadius: 12,
-                                                        style: .continuous))
                         }
                         if gridTab == .posts && hasNext {
                             Spacer().frame(height: 14)
@@ -116,12 +113,12 @@ struct ProfileView: View {
                     ProgressView()
                         .tint(Theme.red)
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 44)
+                        .padding(.top, 40)
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Theme.margin)
             .padding(.top, 18)
-            .padding(.bottom, Theme.dockInset)
+            .padding(.bottom, Theme.pageBottom)
         }
         .background(Theme.bg)
         .onChange(of: state.pendingProfile) { pending in
@@ -139,24 +136,25 @@ struct ProfileView: View {
 
     private func profileCard(_ info: ProfileInfo) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 16) {
-                RemoteImage(candidates: info.picCandidates, maxPixel: 600)
-                    .frame(width: 84, height: 84)
-                    .clipShape(Circle())
-                    .overlay(
-                        Circle().strokeBorder(
-                            LinearGradient(
-                                colors: [Theme.red,
-                                         Color(red: 1, green: 0.45, blue: 0.1)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing),
-                            lineWidth: 3))
-                    .onTapGesture { openPhoto(info) }
+            HStack(spacing: 14) {
+                Button { openPhoto(info) } label: {
+                    RemoteImage(candidates: info.picCandidates, maxPixel: 600)
+                        .frame(width: 84, height: 84)
+                        .clipShape(Circle())
+                        .overlay(
+                            Circle().strokeBorder(
+                                LinearGradient(
+                                    colors: [Theme.red,
+                                             Color(red: 1, green: 0.45, blue: 0.1)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing),
+                                lineWidth: 3))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(PressStyle())
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 5) {
-                        Text("@\(info.username)")
-                            .font(.system(size: 22, weight: .bold))
-                            .foregroundColor(Theme.text)
+                        Text("@\(info.username)").titleStyle()
                             .lineLimit(1)
                         if info.isVerified {
                             Image(systemName: "checkmark.seal.fill")
@@ -171,9 +169,7 @@ struct ProfileView: View {
                             .lineLimit(1)
                     }
                     if info.isPrivate {
-                        Text("Private account")
-                            .font(.system(size: 13))
-                            .foregroundColor(Theme.sub)
+                        Text("Private account").captionStyle()
                     }
                 }
                 Spacer()
@@ -210,8 +206,8 @@ struct ProfileView: View {
     }
 
     private func actionGrid(_ info: ProfileInfo) -> some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
                 SoftButton(label: "Profile pic", icon: "person.crop.rectangle",
                            enabled: !working) { openPhoto(info) }
                 SoftButton(label: "Stories", icon: "circle",
@@ -219,7 +215,7 @@ struct ProfileView: View {
                     openStories(info)
                 }
             }
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 SoftButton(label: "Highlights", icon: "star",
                            enabled: !working && !info.isPrivate) {
                     downloadHighlights(info)
@@ -239,10 +235,8 @@ struct ProfileView: View {
             Segments(values: BulkMode.allCases, selected: $mode,
                      labelOf: { $0.label })
             if !progress.isEmpty {
-                Spacer().frame(height: 10)
-                Text(progress)
-                    .font(.system(size: 13))
-                    .foregroundColor(Theme.sub)
+                Spacer().frame(height: 12)
+                Text(progress).captionStyle()
             }
             Spacer().frame(height: 12)
             RedButton(label: working ? "Working…" : "Download all",
@@ -253,22 +247,25 @@ struct ProfileView: View {
     }
 
     private func gridCell(_ post: GridPost, info: ProfileInfo) -> some View {
-        ZStack(alignment: .topTrailing) {
-            Color.clear
-                .aspectRatio(1, contentMode: .fit)
-                .overlay { RemoteImage(post.thumbUrl, maxPixel: 500) }
-                .clipped()
-            if post.isVideo || post.isCarousel {
-                Image(systemName: post.isCarousel
-                      ? "square.stack.3d.up.fill" : "play.fill")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(.white)
-                    .shadow(color: .black.opacity(0.6), radius: 4)
-                    .padding(7)
+        Button { openPost(post, info: info) } label: {
+            ZStack(alignment: .topTrailing) {
+                Color.clear
+                    .aspectRatio(1, contentMode: .fit)
+                    .overlay { RemoteImage(post.thumbUrl, maxPixel: 500) }
+                    .clipped()
+                if post.isVideo || post.isCarousel {
+                    Image(systemName: post.isCarousel
+                          ? "square.stack.3d.up.fill" : "play.fill")
+                        .font(.system(size: 16))
+                        .foregroundColor(.white)
+                        .shadow(color: .black.opacity(0.54), radius: 4)
+                        .padding(6)
+                        .allowsHitTesting(false)
+                }
             }
+            .contentShape(Rectangle())
         }
-        .contentShape(Rectangle())
-        .onTapGesture { openPost(post, info: info) }
+        .buttonStyle(PressStyle())
     }
 
     // MARK: - Actions
@@ -321,6 +318,13 @@ struct ProfileView: View {
             ImageLoader.shared.prefetch(
                 (reels ?? []).map { $0.thumbUrl }, maxPixel: 500)
             loading = false
+            // Reels proved by the tab fix any older Posts copies.
+            let codes = Set((reels ?? []).map { $0.shortcode })
+            let user = info.username
+            Task.detached(priority: .utility) {
+                reclassifyExisting(shortcodes: codes, to: .reels,
+                                   username: user)
+            }
         }
     }
 
@@ -338,7 +342,8 @@ struct ProfileView: View {
                             shortcode: post.shortcode,
                             category: category,
                             thumbUrl: post.thumbUrl)
-                })
+                },
+                category: category)
             return
         }
         let engine = state.engine
@@ -347,9 +352,11 @@ struct ProfileView: View {
             title: "@\(info.username)",
             posterUrl: post.thumbUrl,
             items: [],
+            category: category,
             resolve: {
                 guard let result = try? await engine.resolvePost(
-                    post.shortcode, expectVideo: post.isVideo)
+                    post.shortcode, expectVideo: post.isVideo,
+                    hint: category)
                 else { return [] }
                 return result.items.map {
                     $0.with(username: info.username,
@@ -381,6 +388,7 @@ struct ProfileView: View {
             title: "@\(info.username)",
             posterUrl: info.bestPic,
             items: [],
+            category: .stories,
             resolve: { await engine.stories(info.username) })
     }
 
@@ -465,8 +473,34 @@ struct ProfileView: View {
                     loadedReels = await state.engine.loadReels(info)
                     reels = loadedReels
                 }
-                let known = Set(all.map { $0.shortcode })
-                all += loadedReels.filter { !known.contains($0.shortcode) }
+                // Merge by shortcode, reels copy upgrades the
+                // timeline copy. The old filter dropped the
+                // reels version, so bulk saved reels as posts.
+                var indexByCode: [String: Int] = [:]
+                for (i, post) in all.enumerated() {
+                    indexByCode[post.shortcode] = i
+                }
+                for reel in loadedReels {
+                    if let i = indexByCode[reel.shortcode] {
+                        all[i].isClip = true
+                        all[i].isVideo = true
+                        if !reel.directItems.isEmpty {
+                            all[i].directItems = reel.directItems
+                        }
+                        if all[i].thumbUrl.isEmpty {
+                            all[i].thumbUrl = reel.thumbUrl
+                        }
+                    } else {
+                        indexByCode[reel.shortcode] = all.count
+                        all.append(reel)
+                    }
+                }
+                let codes = Set(loadedReels.map { $0.shortcode })
+                let user = info.username
+                Task.detached(priority: .utility) {
+                    reclassifyExisting(shortcodes: codes, to: .reels,
+                                       username: user)
+                }
             }
 
             let targets = all.filter { bulkMode.acceptsPost($0) }
@@ -478,7 +512,8 @@ struct ProfileView: View {
                 if items.isEmpty || post.isCarousel {
                     if let result = try? await state.engine.resolvePost(
                         post.shortcode,
-                        expectVideo: post.isVideo && bulkMode == .videos) {
+                        expectVideo: post.isVideo && bulkMode == .videos,
+                        hint: post.category) {
                         items = result.items.filter { bulkMode.accepts($0.kind) }
                     } else {
                         items = []

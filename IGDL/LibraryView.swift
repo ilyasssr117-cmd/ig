@@ -4,8 +4,17 @@ import SwiftUI
 import UIKit
 
 /// Library: everything downloaded. Filter is only
-/// Posts / Reels / Stories. Reloads on every appear and whenever
-/// a download completes — the list can never be stale.
+/// Posts / Reels / Stories (user's rule; Dart filtered
+/// All/Pictures/Videos). Design values are Dart's
+/// library_page.dart: SectionHead LIBRARY/Downloads, spacing
+/// 6, body count, spacing 16, segments, selection glass bar
+/// radius 18 padding 12/8 spacing 14, grid 3 cols spacing 8
+/// ratio 0.8 radius 14, size Tag bottom-left 7, check circle
+/// 24 top-right 8. Video cells keep their generated thumbnail
+/// (Dart showed a placeholder; thumbnails are the Swift
+/// improvement he already uses) with the Dart glass play badge.
+/// Reload is async and coalesced; first open runs the legacy
+/// migration in the background.
 struct LibraryView: View {
     var isActive: Bool
     @ObservedObject private var store = Store.shared
@@ -16,6 +25,9 @@ struct LibraryView: View {
     @State private var preview: LibraryFile?
     @State private var showShare = false
     @State private var confirmDelete = false
+    @State private var reloadTask: Task<Void, Never>?
+    @State private var migrationStarted = false
+    @State private var loadedOnce = false
 
     private var visible: [LibraryFile] {
         files.filter { $0.category == filter }
@@ -28,14 +40,7 @@ struct LibraryView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Downloads")
-                            .font(.system(size: 34, weight: .bold))
-                            .foregroundColor(Theme.text)
-                        Text("\(files.count) · \(fmtBytes(files.reduce(0) { $0 + $1.size }))")
-                            .foregroundColor(Theme.sub)
-                            .font(.system(size: 15))
-                    }
+                    SectionHead(overline: "Library", title: "Downloads")
                     Spacer()
                     if !files.isEmpty {
                         Button(selecting ? "Done" : "Select") {
@@ -44,48 +49,41 @@ struct LibraryView: View {
                         }
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(Theme.red)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                        .buttonStyle(PressStyle())
                     }
                 }
+                Spacer().frame(height: 6)
+                Text("\(files.count) · \(fmtBytes(files.reduce(0) { $0 + $1.size }))")
+                    .bodyStyle()
                 Spacer().frame(height: 16)
                 Segments(values: MediaCategory.allCases, selected: $filter,
                          labelOf: { $0.label })
 
                 if selecting && !selected.isEmpty {
                     Spacer().frame(height: 14)
-                    HStack(spacing: 18) {
-                        Text("\(selected.count) selected")
-                            .foregroundColor(Theme.text)
-                            .font(.system(size: 15, weight: .semibold))
+                    HStack(spacing: 0) {
+                        Text("\(selected.count) selected").labelStyle()
                         Spacer()
                         iconButton("square.and.arrow.up") { showShare = true }
                         iconButton("photo.on.rectangle") { saveSelected() }
                         iconButton("trash", danger: true) { confirmDelete = true }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(.ultraThinMaterial,
-                                in: RoundedRectangle(cornerRadius: 18,
-                                                     style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 18,
-                                              style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.12)))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background { GlassBackground(radius: 18) }
                 }
 
                 Spacer().frame(height: 16)
-                if visible.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "tray")
-                            .font(.system(size: 40))
-                            .foregroundColor(Theme.sub)
-                        Text("Nothing here yet")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundColor(Theme.text)
-                        Text("Your downloads will show here.")
-                            .foregroundColor(Theme.sub)
-                            .font(.system(size: 15))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 60)
+                if !loadedOnce {
+                    ProgressView().tint(Theme.red)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 60)
+                } else if visible.isEmpty {
+                    EmptyState(icon: "rectangle.stack",
+                               title: "Nothing here yet",
+                               message: "Your downloads will show here.")
                 } else {
                     LazyVGrid(
                         columns: Array(
@@ -98,13 +96,16 @@ struct LibraryView: View {
                     }
                 }
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, Theme.margin)
             .padding(.top, 18)
             .padding(.bottom, Theme.dockInset)
         }
         .background(Theme.bg)
-        .refreshable { reload() }
-        .onAppear { reload() }
+        .refreshable { await reloadNow() }
+        .onAppear {
+            reload()
+            startMigrationIfNeeded()
+        }
         .onChange(of: isActive) { active in
             if active { reload() }
         }
@@ -121,63 +122,115 @@ struct LibraryView: View {
         }
     }
 
+    /// Dart selection-bar icon: size 20, padding 9 — 44 hit here.
     private func iconButton(_ name: String, danger: Bool = false,
                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: name)
-                .font(.system(size: 18, weight: .semibold))
+                .font(.system(size: 20))
                 .foregroundColor(danger ? Theme.red : Theme.text)
+                .padding(9)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
     }
 
     private func cell(_ file: LibraryFile) -> some View {
         let isSelected = selected.contains(file.id)
-        return ZStack(alignment: .topTrailing) {
-            Color.clear
-                .aspectRatio(0.8, contentMode: .fit)
-                .overlay { LocalThumb(file: file) }
-                .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            if file.isVideo {
-                VStack {
-                    Spacer()
-                    HStack {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundColor(.white)
-                            .shadow(color: .black.opacity(0.6), radius: 4)
-                        Spacer()
-                    }
-                }
-                .padding(8)
-            }
+        return Button {
             if selecting {
-                Image(systemName: isSelected
-                      ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 24))
-                    .foregroundColor(isSelected ? Theme.red : .white.opacity(0.85))
-                    .shadow(color: .black.opacity(0.5), radius: 3)
-                    .padding(6)
-            }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if selecting {
+                hapticSelection()
                 if isSelected { selected.remove(file.id) }
                 else { selected.insert(file.id) }
             } else {
                 preview = file
             }
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Color.clear
+                    .aspectRatio(0.8, contentMode: .fit)
+                    .overlay { LocalThumb(file: file) }
+                    .clipped()
+                if file.isVideo {
+                    // Dart glass play badge, centered.
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 18))
+                        .foregroundColor(.white)
+                        .padding(10)
+                        .background { GlassBackground(radius: 22,
+                                                      shadow: false) }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .allowsHitTesting(false)
+                }
+                VStack {
+                    Spacer()
+                    HStack {
+                        Tag(label: fmtBytes(file.size))
+                        Spacer()
+                    }
+                }
+                .padding(7)
+                .allowsHitTesting(false)
+                if selecting {
+                    ZStack {
+                        Circle()
+                            .fill(isSelected ? Theme.redDark
+                                  : Color.black.opacity(0.45))
+                            .overlay(Circle().strokeBorder(
+                                Color.white.opacity(0.8), lineWidth: 1.2))
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                        }
+                    }
+                    .frame(width: 24, height: 24)
+                    .padding(8)
+                    .allowsHitTesting(false)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 14,
+                                           style: .continuous))
         }
-        .onLongPressGesture {
-            selecting = true
-            selected.insert(file.id)
+        .buttonStyle(PressStyle())
+        .onLongPressGesture(minimumDuration: 0.45) {
+            if !selecting {
+                hapticLight()
+                selecting = true
+                selected.insert(file.id)
+            }
         }
     }
 
+    /// Coalesced async reload: a burst of download completions
+    /// becomes one scan, off the main thread.
     private func reload() {
-        files = scanLibrary()
+        reloadTask?.cancel()
+        reloadTask = Task {
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled else { return }
+            await reloadNow()
+        }
+    }
+
+    private func reloadNow() async {
+        files = await scanLibraryAsync()
+        loadedOnce = true
+    }
+
+    private func startMigrationIfNeeded() {
+        guard !migrationStarted else { return }
+        migrationStarted = true
+        let engine = AppState.shared.engine
+        Task(priority: .utility) {
+            let moved = await migrateLegacyLibrary(engine: engine)
+            if moved > 0 {
+                await reloadNow()
+                ToastCenter.shared.show("Library sorted")
+            }
+        }
     }
 
     private func saveSelected() {
@@ -197,21 +250,31 @@ struct LibraryView: View {
     }
 
     private func deleteSelected() {
-        for file in selectedFiles {
-            try? FileManager.default.removeItem(at: file.url)
-        }
+        let chosen = selectedFiles
         selected.removeAll()
         selecting = false
-        Store.shared.downloadsChanged()
-        reload()
+        Task.detached(priority: .userInitiated) {
+            for file in chosen {
+                try? FileManager.default.removeItem(at: file.url)
+            }
+            Store.shared.downloadsChanged()
+        }
         ToastCenter.shared.show("Deleted")
     }
 }
 
-/// Local thumbnail: downsampled image, or a generated video frame.
+/// Local thumbnail: downsampled image, or a generated video
+/// frame. Cached by path; generation runs off the main thread
+/// and a cache hit paints on the first frame.
 private struct LocalThumb: View {
     var file: LibraryFile
     @State private var image: UIImage?
+
+    init(file: LibraryFile) {
+        self.file = file
+        _image = State(initialValue: Self.cache.object(
+            forKey: Self.cacheKey(file)))
+    }
 
     var body: some View {
         Group {
@@ -221,47 +284,63 @@ private struct LocalThumb: View {
                     .aspectRatio(contentMode: .fill)
             } else {
                 ZStack {
-                    Theme.fill
-                    Image(systemName: file.isVideo ? "play.rectangle" : "photo")
-                        .foregroundColor(Theme.sub.opacity(0.6))
+                    Theme.surface2
+                    Image(systemName: file.isVideo
+                          ? "play.rectangle.fill" : "photo")
+                        .font(.system(size: 28))
+                        .foregroundColor(Theme.sub)
                 }
             }
         }
         .task(id: file.id) {
-            image = await Self.load(file)
+            if image == nil {
+                image = await Self.load(file)
+            }
         }
     }
 
-    private static let cache = NSCache<NSString, UIImage>()
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 300
+        cache.totalCostLimit = 100 * 1024 * 1024
+        return cache
+    }()
+
+    /// Path + mtime + size: a replaced file never shows a
+    /// stale thumb.
+    private static func cacheKey(_ file: LibraryFile) -> NSString {
+        "\(file.id)|\(file.modified.timeIntervalSince1970)|\(file.size)"
+            as NSString
+    }
 
     private static func load(_ file: LibraryFile) async -> UIImage? {
-        if let hit = cache.object(forKey: file.id as NSString) { return hit }
-        let loaded: UIImage?
-        if file.isVideo {
-            let asset = AVURLAsset(url: file.url)
-            let generator = AVAssetImageGenerator(asset: asset)
-            generator.appliesPreferredTrackTransform = true
-            generator.maximumSize = CGSize(width: 500, height: 500)
-            if let cg = try? await generator.image(
-                at: CMTime(seconds: 0.1, preferredTimescale: 600)).image {
-                loaded = UIImage(cgImage: cg)
-            } else {
-                loaded = nil
+        if let hit = cache.object(forKey: cacheKey(file)) { return hit }
+        let loaded: UIImage? = await Task.detached(priority: .utility) {
+            if file.isVideo {
+                let asset = AVURLAsset(url: file.url)
+                let generator = AVAssetImageGenerator(asset: asset)
+                generator.appliesPreferredTrackTransform = true
+                generator.maximumSize = CGSize(width: 500, height: 500)
+                if let cg = try? await generator.image(
+                    at: CMTime(seconds: 0.1, preferredTimescale: 600)).image {
+                    return UIImage(cgImage: cg)
+                }
+                return nil
             }
-        } else if let data = try? Data(contentsOf: file.url),
+            guard let data = try? Data(contentsOf: file.url),
                   let source = CGImageSourceCreateWithData(data as CFData, nil),
                   let cg = CGImageSourceCreateThumbnailAtIndex(
                     source, 0,
                     [kCGImageSourceCreateThumbnailFromImageAlways: true,
                      kCGImageSourceThumbnailMaxPixelSize: 500,
                      kCGImageSourceCreateThumbnailWithTransform: true]
-                        as CFDictionary) {
-            loaded = UIImage(cgImage: cg)
-        } else {
-            loaded = nil
-        }
+                        as CFDictionary)
+            else { return nil }
+            return UIImage(cgImage: cg)
+        }.value
         if let loaded {
-            cache.setObject(loaded, forKey: file.id as NSString)
+            cache.setObject(loaded, forKey: cacheKey(file),
+                            cost: Int(loaded.size.width * loaded.size.height * 4))
         }
         return loaded
     }

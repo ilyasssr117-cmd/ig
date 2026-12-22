@@ -1,0 +1,57 @@
+name: Build IGDL iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build iOS (unsigned)
+        run: |
+          xcodebuild -project IGDL.xcodeproj \
+            -scheme IGDL \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP=$(find build -path "*Release-iphoneos/IGDL.app" -maxdepth 6 | head -1)
+          test -n "$APP"
+          rm -rf Payload IGDL.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/IGDL.app
+          zip -qr IGDL.ipa Payload
+          ls -lh IGDL.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: IGDL-IPA
+          path: IGDL.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" \
+            --title "IGDL build ${{ github.run_number }}" \
+            --notes "Unsigned IPA" || true
+          gh release upload "build-${{ github.run_number }}" IGDL.ipa --clobber

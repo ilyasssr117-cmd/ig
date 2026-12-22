@@ -254,8 +254,9 @@ struct ProfileView: View {
 
     private func gridCell(_ post: GridPost, info: ProfileInfo) -> some View {
         ZStack(alignment: .topTrailing) {
-            RemoteImage(post.thumbUrl, maxPixel: 500)
-                .aspectRatio(1, contentMode: .fill)
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .overlay { RemoteImage(post.thumbUrl, maxPixel: 500) }
                 .clipped()
             if post.isVideo || post.isCarousel {
                 Image(systemName: post.isCarousel

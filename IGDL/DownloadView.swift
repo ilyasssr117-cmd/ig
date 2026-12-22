@@ -146,9 +146,13 @@ struct DownloadView: View {
     private func gridCell(_ item: MediaItem, index: Int) -> some View {
         let isSelected = selected.contains(item.id)
         return ZStack(alignment: .topTrailing) {
-            RemoteImage(candidates: [item.thumbUrl, item.isVideo ? "" : item.url]
-                .filter { !$0.isEmpty }, maxPixel: 500)
-                .aspectRatio(1, contentMode: .fill)
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .overlay {
+                    RemoteImage(candidates: [item.thumbUrl,
+                                             item.isVideo ? "" : item.url]
+                        .filter { !$0.isEmpty }, maxPixel: 500)
+                }
                 .clipped()
             if item.isVideo {
                 VStack {

@@ -134,8 +134,9 @@ struct LibraryView: View {
     private func cell(_ file: LibraryFile) -> some View {
         let isSelected = selected.contains(file.id)
         return ZStack(alignment: .topTrailing) {
-            LocalThumb(file: file)
-                .aspectRatio(0.8, contentMode: .fill)
+            Color.clear
+                .aspectRatio(0.8, contentMode: .fit)
+                .overlay { LocalThumb(file: file) }
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             if file.isVideo {

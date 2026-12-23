@@ -128,7 +128,7 @@ struct ProfileView: View {
             load()
         }
         .fullScreenCover(item: $preview) { request in
-            PreviewView(request: request)
+            PreviewView(request: request).id(request.id)
         }
     }
 
@@ -277,6 +277,12 @@ struct ProfileView: View {
             ToastCenter.shared.show("Enter a username")
             return
         }
+        // Same account already open: re-searching only pressures
+        // Instagram's rate limit and throws away the loaded grid.
+        if let info, info.username.lowercased() == username.lowercased() {
+            return
+        }
+        guard !loading else { return }
         loading = true
         let request = UUID()
         loadId = request

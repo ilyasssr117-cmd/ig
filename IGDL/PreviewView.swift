@@ -119,6 +119,7 @@ struct PreviewView: View {
                 }
             }
         }
+        .overlay { ToastView() }
         .task(id: request.id) {
             if items.isEmpty, !request.shortcode.isEmpty,
                let cached = ResolvedCache.shared.get(request.shortcode) {
@@ -495,6 +496,7 @@ struct LocalPreviewView: View {
                 .transition(.opacity)
             }
         }
+        .overlay { ToastView() }
         .sheet(isPresented: $showShare) {
             ShareSheet(items: [file.url])
         }
@@ -537,29 +539,44 @@ struct LocalPreviewView: View {
                 Image(systemName: playing ? "pause.fill" : "play.fill")
                     .font(.system(size: 24))
                     .foregroundColor(.white)
-                    .frame(width: 44, height: 44)
+                    .frame(width: 44, height: 36)
                     .contentShape(Rectangle())
             }
             .buttonStyle(PressStyle())
             Text(fmtTime(position))
                 .font(.system(size: 12)).foregroundColor(.white)
-            Slider(
-                value: Binding(
-                    get: { duration > 0 ? position / duration : 0 },
-                    set: { fraction in
+            GeometryReader { geo in
+                let fraction = duration > 0
+                    ? min(max(position / duration, 0), 1) : 0
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.25))
+                        .frame(height: 3)
+                    Capsule().fill(Theme.red)
+                        .frame(width: geo.size.width * fraction, height: 3)
+                    Circle().fill(.white)
+                        .frame(width: 12, height: 12)
+                        .offset(x: geo.size.width * fraction - 6)
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .onChanged { value in
                         guard duration > 0, let player else { return }
-                        position = fraction * duration
+                        scrubbing = true
+                        let f = min(max(value.location.x
+                                        / geo.size.width, 0), 1)
+                        position = f * duration
                         player.seek(to: CMTime(seconds: position,
                                                preferredTimescale: 600))
-                    }),
-                in: 0...1,
-                onEditingChanged: { editing in scrubbing = editing })
-                .tint(Theme.red)
+                    }
+                    .onEnded { _ in scrubbing = false })
+            }
+            .frame(height: 44)
             Text(fmtTime(duration))
                 .font(.system(size: 12)).foregroundColor(.white)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 6)
         .background { GlassBackground(radius: 24) }
     }
 
@@ -569,7 +586,7 @@ struct LocalPreviewView: View {
             Image(systemName: icon)
                 .font(.system(size: 19))
                 .foregroundColor(.white)
-                .padding(9)
+                .frame(width: 40, height: 40)
                 .background { GlassBackground(radius: 20) }
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())

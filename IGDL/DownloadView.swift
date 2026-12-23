@@ -100,7 +100,7 @@ struct DownloadView: View {
             if phase == .active { checkClipboard() }
         }
         .fullScreenCover(item: $preview) { request in
-            PreviewView(request: request)
+            PreviewView(request: request).id(request.id)
         }
     }
 

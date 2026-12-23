@@ -111,7 +111,7 @@ struct LibraryView: View {
         }
         .onChange(of: store.downloadsVersion) { _ in reload() }
         .fullScreenCover(item: $preview) { file in
-            LocalPreviewView(file: file)
+            LocalPreviewView(file: file).id(file.id)
         }
         .sheet(isPresented: $showShare) {
             ShareSheet(items: selectedFiles.map { $0.url })

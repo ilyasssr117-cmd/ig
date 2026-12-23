@@ -245,8 +245,11 @@ extension Engine {
         // surface for the real media_count.
         let countIsPageSize = timelineHasNext
             && (info?.posts ?? 0) <= timelineEdges
-        if info == nil || timeline == nil || info?.posts == 0
-            || info?.bestPic.isEmpty == true || countIsPageSize {
+        // Always merge it when it answers: the SSR count can be
+        // feed-only (66 shown for a 214-post account whose rest
+        // are reels), and media_count here is the real total.
+        _ = countIsPageSize
+        if true {
             let encoded = username.addingPercentEncoding(
                 withAllowedCharacters: .alphanumerics.union(
                     CharacterSet(charactersIn: "-._~"))) ?? username
@@ -282,17 +285,31 @@ extension Engine {
         var cursor = pageInfo.map { jStr($0["end_cursor"]) } ?? ""
         var hasNext = (pageInfo?["has_next_page"] as? Bool) == true
 
-        // Weak/absent grid: replay the posts-tab connection directly.
-        if posts.count < 12 && !profile.pageId.isEmpty {
+        // Always merge the posts-tab first page: the SSR timeline
+        // can lag behind (newest post missing while its direct
+        // link opens fine). Merge by shortcode, newest first.
+        if !profile.pageId.isEmpty {
             let replay = await postsTabPage(profile, cursor: nil)
             let replayPosts = edgesToPosts(replay)
-            if replayPosts.count > posts.count {
-                posts = replayPosts
-                pageInfo = jDict(replay?["page_info"])
-                cursor = pageInfo.map { jStr($0["end_cursor"]) } ?? cursor
-                hasNext = (pageInfo?["has_next_page"] as? Bool) == true
+            if !replayPosts.isEmpty {
+                var byCode: [String: GridPost] = [:]
+                for post in posts { byCode[post.shortcode] = post }
+                for post in replayPosts where byCode[post.shortcode] == nil {
+                    byCode[post.shortcode] = post
+                }
+                posts = Array(byCode.values)
+                let replayInfo = jDict(replay?["page_info"])
+                let replayCursor = replayInfo.map {
+                    jStr($0["end_cursor"])
+                } ?? ""
+                if !replayCursor.isEmpty {
+                    cursor = replayCursor
+                    hasNext = (replayInfo?["has_next_page"] as? Bool)
+                        ?? hasNext
+                }
             }
         }
+        posts.sort { $0.takenAt > $1.takenAt }
 
         // Never show 0 posts over a non-empty grid.
         if profile.posts == 0 {
@@ -387,6 +404,10 @@ extension Engine {
         // the rest as timeline clips.
         var attemptedPagination = false
         var stalls = 0
+        // First GraphQL attempt restarts from the top (after: null)
+        // so the newest reel cannot be skipped by a stale page
+        // connection cursor; later attempts paginate normally.
+        var freshFirstPage = true
         for _ in 0..<maxPages
         where !info.userId.isEmpty
             && (posts.isEmpty || hasNext || !attemptedPagination) {
@@ -395,13 +416,15 @@ extension Engine {
             var attempts: [(String, String, [String: Any])] = [
                 ("PolarisProfileReelsTabContentQuery_connection",
                  "7845543455542541",
-                 ["after": cursor.isEmpty ? NSNull() : cursor,
+                 ["after": (freshFirstPage || cursor.isEmpty)
+                      ? NSNull() : cursor,
                   "data": ["page_size": 12, "include_feed_video": true,
                            "target_user_id": info.userId],
                   "first": 12]),
                 ("PolarisProfileReelsTabContentQuery_connection",
                  "29285972954340351",
-                 ["after": cursor.isEmpty ? NSNull() : cursor,
+                 ["after": (freshFirstPage || cursor.isEmpty)
+                      ? NSNull() : cursor,
                   "data": ["include_feed_video": true, "page_size": 12,
                            "target_user_id": info.userId],
                   "first": 12, "id": info.userId]),
@@ -416,7 +439,7 @@ extension Engine {
                 data["target_user_id"] = info.userId
                 variables["data"] = data
                 if variables["id"] != nil { variables["id"] = info.userId }
-                variables["after"] = cursor.isEmpty
+                variables["after"] = (freshFirstPage || cursor.isEmpty)
                     ? NSNull() as Any : cursor
                 attempts.insert((name, value.0, variables), at: 0)
             }
@@ -445,10 +468,12 @@ extension Engine {
             // Missing has_next_page is not false: a live cursor
             // means try the next page.
             hasNext = (pageInfo?["has_next_page"] as? Bool) ?? !next.isEmpty
+            freshFirstPage = false
             stalls = posts.count == before ? stalls + 1 : 0
             if stalls >= 2 || next.isEmpty || next == cursor { break }
             cursor = next
         }
+        posts.sort { $0.takenAt > $1.takenAt }
         return posts
     }
 

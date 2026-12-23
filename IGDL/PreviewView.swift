@@ -46,9 +46,6 @@ struct PreviewView: View {
     @State private var downloading = false
     @State private var savedKeys: Set<String> = []
 
-    @State private var failed = false
-    @State private var attempt = 0
-    @State private var currentNow = false
 
     var body: some View {
         ZStack {
@@ -297,6 +294,9 @@ private struct VideoPage: View {
     @State private var player: AVPlayer?
     @State private var ready = false
     @State private var playing = false
+    @State private var failed = false
+    @State private var attempt = 0
+    @State private var currentNow = false
 
     var body: some View {
         ZStack {

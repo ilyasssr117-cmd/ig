@@ -47,33 +47,28 @@ final class ImageLoader {
         let key = "\(urlString)|\(maxPixel)"
         if let hit = cache.object(forKey: key as NSString) { return hit }
 
-        lock.lock()
-        if let existing = inFlight[key] {
-            lock.unlock()
+        if let existing = lock.withLock({ inFlight[key] }) {
             return await existing.value
         }
         // Detached: callers run on the main actor, and an
         // inherited-actor Task would decode on the main thread,
         // stalling taps while grids fill in.
-        let task = Task.detached(priority: .userInitiated) { [session] in
+        let task = Task<UIImage?, Never>.detached(priority: .userInitiated) { [session] in
             guard let url = URL(string: urlString) else { return nil }
             var request = URLRequest(url: url)
             for (k, v) in Self.cdnHeaders {
                 request.setValue(v, forHTTPHeaderField: k)
             }
             guard let (data, response) = try? await session.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode ?? 0 < 400,
+                  ((response as? HTTPURLResponse)?.statusCode ?? 0) < 400,
                   !data.isEmpty
             else { return nil }
             return Self.decode(data, maxPixel: maxPixel)
         }
-        inFlight[key] = task
-        lock.unlock()
+        lock.withLock { inFlight[key] = task }
 
         let image = await task.value
-        lock.lock()
-        inFlight.removeValue(forKey: key)
-        lock.unlock()
+        lock.withLock { _ = inFlight.removeValue(forKey: key) }
         if let image {
             cache.setObject(image, forKey: key as NSString,
                             cost: Int(image.size.width * image.size.height * 4))

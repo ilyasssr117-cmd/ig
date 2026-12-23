@@ -92,10 +92,15 @@ extension Engine {
     private func toProfile(_ user: [String: Any], _ username: String) -> ProfileInfo {
         let hd = jDict(user["hd_profile_pic_url_info"])
         func countOf(_ edgeKey: String, _ flatKey: String) -> Int {
+            // Flat counts are totals. The timeline edge "count"
+            // can be just the first page size (12), which is how
+            // a 47-post profile showed 12.
+            let flat = safeInt(user[flatKey])
+            if flat > 0 { return flat }
             if let edge = jDict(user[edgeKey]), edge["count"] != nil {
                 return safeInt(edge["count"])
             }
-            return safeInt(user[flatKey])
+            return 0
         }
         // Keep the ORIGINAL urls here. Stripping the size crop can
         // produce a URL the CDN rejects; display falls back through
@@ -140,9 +145,13 @@ extension Engine {
             // tab itself. A feed video (media_type 2) without that
             // metadata is a post video, not a reel.
             let productType = jStr(node["product_type"])
-            let isClip = !isCarousel
-                && (reels || productType == "clips" || productType == "igtv"
-                    || (node["_reel"] as? Bool) == true)
+            // The reels connection can carry picture posts
+            // (include_feed_video); a picture is never a clip.
+            let isClip = !isCarousel && mediaType != 1
+                && (productType == "clips" || productType == "igtv"
+                    || (node["_reel"] as? Bool) == true
+                    || (reels && (mediaType == 2
+                        || (node["is_video"] as? Bool) == true)))
             let isVideo = isClip || mediaType == 2
                 || (node["is_video"] as? Bool) == true
             var direct: [MediaItem] = []
@@ -228,8 +237,16 @@ extension Engine {
 
         // web_profile_info (dying, but cheap when it answers).
         // Fetched whenever anything is missing, then merged.
+        let timelineEdges = jArr(timeline?["edges"])?.count ?? 0
+        let timelineHasNext =
+            (jDict(timeline?["page_info"])?["has_next_page"] as? Bool) == true
+        // A posts count equal to the first page while more pages
+        // exist is the page size, not the total: ask the other
+        // surface for the real media_count.
+        let countIsPageSize = timelineHasNext
+            && (info?.posts ?? 0) <= timelineEdges
         if info == nil || timeline == nil || info?.posts == 0
-            || info?.bestPic.isEmpty == true {
+            || info?.bestPic.isEmpty == true || countIsPageSize {
             let encoded = username.addingPercentEncoding(
                 withAllowedCharacters: .alphanumerics.union(
                     CharacterSet(charactersIn: "-._~"))) ?? username
@@ -299,6 +316,7 @@ extension Engine {
         for (name, value) in harvestedSnapshot()
         where name.contains("ProfilePostsTab") {
             var variables = value.1
+            if variables["id"] != nil { variables["id"] = info.pageId }
             if let cursor {
                 variables["after"] = cursor
                 variables["first"] = 12
@@ -362,10 +380,19 @@ extension Engine {
         var hasNext = (jDict(connection?["page_info"])?["has_next_page"]
             as? Bool) == true
 
+        // The reels page connection often omits has_next_page,
+        // so pagination must be attempted at least once even
+        // when the first page arrived — otherwise only the
+        // first 12 reels show until posts pagination surfaces
+        // the rest as timeline clips.
+        var attemptedPagination = false
+        var stalls = 0
         for _ in 0..<maxPages
-        where !info.userId.isEmpty && (posts.isEmpty || hasNext) {
+        where !info.userId.isEmpty
+            && (posts.isEmpty || hasNext || !attemptedPagination) {
+            attemptedPagination = true
             var found: [String: Any]?
-            let attempts: [(String, String, [String: Any])] = [
+            var attempts: [(String, String, [String: Any])] = [
                 ("PolarisProfileReelsTabContentQuery_connection",
                  "7845543455542541",
                  ["after": cursor.isEmpty ? NSNull() : cursor,
@@ -379,6 +406,20 @@ extension Engine {
                            "target_user_id": info.userId],
                   "first": 12, "id": info.userId]),
             ]
+            // Harvested reels query first, retargeted to this user
+            // and cursor — doc_ids rotate, harvested ones are live.
+            for (name, value) in harvestedSnapshot()
+            where name.contains("ProfileReelsTab") {
+                var variables = value.1
+                guard var data = variables["data"] as? [String: Any],
+                      data["target_user_id"] != nil else { continue }
+                data["target_user_id"] = info.userId
+                variables["data"] = data
+                if variables["id"] != nil { variables["id"] = info.userId }
+                variables["after"] = cursor.isEmpty
+                    ? NSNull() as Any : cursor
+                attempts.insert((name, value.0, variables), at: 0)
+            }
             for (name, docId, variables) in attempts {
                 guard let data = try? await graphqlPost(
                     "reels_tab", "/graphql/query", docId, name, variables,
@@ -389,15 +430,23 @@ extension Engine {
                     namedConnection(payload,
                                     "xdt_api__v1__clips__user__connection_v2")
                     ?? findConnection(payload)
-                if let found, !(jArr(found["edges"]) ?? []).isEmpty { break }
+                // A page of only already-seen reels is not progress:
+                // keep trying the next attempt instead of stopping.
+                if let found, edgesToPosts(found, reels: true)
+                    .contains(where: { !seen.contains($0.shortcode) }) {
+                    break
+                }
             }
             guard let found else { break }
             let before = posts.count
             absorb(edgesToPosts(found, reels: true))
             let pageInfo = jDict(found["page_info"])
             let next = pageInfo.map { jStr($0["end_cursor"]) } ?? ""
-            hasNext = (pageInfo?["has_next_page"] as? Bool) == true
-            if posts.count == before || next.isEmpty || next == cursor { break }
+            // Missing has_next_page is not false: a live cursor
+            // means try the next page.
+            hasNext = (pageInfo?["has_next_page"] as? Bool) ?? !next.isEmpty
+            stalls = posts.count == before ? stalls + 1 : 0
+            if stalls >= 2 || next.isEmpty || next == cursor { break }
             cursor = next
         }
         return posts

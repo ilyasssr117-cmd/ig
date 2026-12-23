@@ -28,6 +28,7 @@ struct LibraryView: View {
     @State private var reloadTask: Task<Void, Never>?
     @State private var migrationStarted = false
     @State private var loadedOnce = false
+    @State private var suppressTapUntil = Date.distantPast
 
     private var visible: [LibraryFile] {
         files.filter { $0.category == filter }
@@ -111,7 +112,8 @@ struct LibraryView: View {
         }
         .onChange(of: store.downloadsVersion) { _ in reload() }
         .fullScreenCover(item: $preview) { file in
-            LocalPreviewView(file: file).id(file.id)
+            LocalPreviewPager(files: visible, startId: file.id)
+                .id(file.id)
         }
         .sheet(isPresented: $showShare) {
             ShareSheet(items: selectedFiles.map { $0.url })
@@ -139,6 +141,9 @@ struct LibraryView: View {
     private func cell(_ file: LibraryFile) -> some View {
         let isSelected = selected.contains(file.id)
         return Button {
+            // The tap that ends a long press must not also open
+            // the preview or toggle the selection back off.
+            guard Date() > suppressTapUntil else { return }
             if selecting {
                 hapticSelection()
                 if isSelected { selected.remove(file.id) }
@@ -196,11 +201,10 @@ struct LibraryView: View {
         }
         .buttonStyle(PressStyle())
         .onLongPressGesture(minimumDuration: 0.45) {
-            if !selecting {
-                hapticLight()
-                selecting = true
-                selected.insert(file.id)
-            }
+            suppressTapUntil = Date().addingTimeInterval(0.6)
+            hapticLight()
+            selecting = true
+            selected.insert(file.id)
         }
     }
 

@@ -80,11 +80,13 @@ private func bestUrl(_ candidates: [Any]?, keys: [String] = ["url", "src"]) -> S
 /// is a story): a video inside a post carousel is not a reel.
 func collectMedia(_ node: Any?, into out: inout [MediaItem],
                   seen: inout Set<String>, route: String = "",
-                  hint: MediaCategory = .posts, inCarousel: Bool = false) {
+                  hint: MediaCategory = .posts, inCarousel: Bool = false,
+                  parentCode: String = "") {
     if let list = jArr(node) {
         for child in list {
             collectMedia(child, into: &out, seen: &seen, route: route,
-                         hint: hint, inCarousel: inCarousel)
+                         hint: hint, inCarousel: inCarousel,
+                         parentCode: parentCode)
         }
         return
     }
@@ -92,10 +94,14 @@ func collectMedia(_ node: Any?, into out: inout [MediaItem],
 
     let typename = jStr(node["__typename"])
     let mediaType = safeInt(node["media_type"])
-    let shortcode = {
+    let ownCode = {
         let a = jStr(node["shortcode"])
         return a.isEmpty ? jStr(node["code"]) : a
     }()
+    // Carousel children belong to the parent post even when they
+    // carry their own code, so the strict target filter keeps them.
+    let shortcode = !parentCode.isEmpty && (inCarousel || ownCode.isEmpty)
+        ? parentCode : ownCode
     let takenAt = safeInt(node["taken_at_timestamp"] ?? node["taken_at"])
     let mediaId = {
         let a = jStr(node["id"])
@@ -141,7 +147,8 @@ func collectMedia(_ node: Any?, into out: inout [MediaItem],
             // A video child of a post carousel stays a post video,
             // even if the child node carries clip-ish fields.
             collectMedia(inner, into: &out, seen: &seen, route: route,
-                         hint: hint, inCarousel: true)
+                         hint: hint, inCarousel: true,
+                         parentCode: shortcode)
         }
         return
     }
@@ -195,7 +202,8 @@ func collectMedia(_ node: Any?, into out: inout [MediaItem],
 
     for value in node.values where value is [String: Any] || value is [Any] {
         collectMedia(value, into: &out, seen: &seen, route: route,
-                     hint: hint, inCarousel: inCarousel)
+                     hint: hint, inCarousel: inCarousel,
+                     parentCode: parentCode.isEmpty ? shortcode : parentCode)
     }
 }
 
@@ -314,7 +322,10 @@ func itemsFromHtml(_ page: String, route: String = "",
         items = items.filter { $0.shortcode.isEmpty || $0.shortcode == targetCode }
     }
 
-    if !items.contains(where: { $0.isVideo }) {
+    // Raw mp4 mining stamps any video in the page with the
+    // target shortcode, so it must never run for a targeted
+    // post — that is how a neighbouring reel entered a preview.
+    if targetCode.isEmpty && !items.contains(where: { $0.isVideo }) {
         let video = rawVideoUrl(page)
         if !video.isEmpty {
             if items.count == 1 && !items[0].isVideo { items = [] }

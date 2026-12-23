@@ -19,6 +19,37 @@ struct PreviewRequest: Identifiable {
     var resolve: (() async -> [MediaItem])? = nil
 }
 
+/// Swipeable preview across a whole profile grid.
+struct PreviewPager: Identifiable {
+    let id = UUID()
+    var requests: [PreviewRequest]
+    var startIndex: Int
+}
+
+struct PreviewPagerView: View {
+    var pager: PreviewPager
+    @State private var index: Int
+
+    init(pager: PreviewPager) {
+        self.pager = pager
+        _index = State(initialValue: pager.startIndex)
+    }
+
+    var body: some View {
+        TabView(selection: $index) {
+            ForEach(Array(pager.requests.enumerated()),
+                    id: \.element.id) { pair in
+                PreviewView(request: pair.element,
+                            isCurrent: pair.offset == index)
+                    .tag(pair.offset)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .background(Color.black)
+        .ignoresSafeArea()
+    }
+}
+
 /// Remote preview, Dart media_preview.dart: black, swipe pages,
 /// top row inset 12 (round back 38 black 0.4 icon 20, spacing
 /// 10, title 16 w600, count white70), bottom buttons inset 16,
@@ -29,12 +60,14 @@ struct PreviewRequest: Identifiable {
 /// target is 44.
 struct PreviewView: View {
     var request: PreviewRequest
+    var isCurrent: Bool = true
     @Environment(\.dismiss) private var dismiss
     @State private var items: [MediaItem]
     @State private var index: Int
 
-    init(request: PreviewRequest) {
+    init(request: PreviewRequest, isCurrent: Bool = true) {
         self.request = request
+        self.isCurrent = isCurrent
         // Direct previews render on frame one, no poster swap.
         _items = State(initialValue: request.items.map {
             $0.with(category: request.category)
@@ -61,7 +94,7 @@ struct PreviewView: View {
                 TabView(selection: $index) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { pair in
                         MediaPage(item: pair.element,
-                                  isCurrent: pair.offset == index)
+                                  isCurrent: isCurrent && pair.offset == index)
                             .tag(pair.offset)
                     }
                 }
@@ -121,6 +154,18 @@ struct PreviewView: View {
         }
         .overlay { ToastView() }
         .task(id: request.id) {
+            // Neighbour pages must not resolve (or play) early:
+            // that pressure is what mixed previews up.
+            guard isCurrent else { return }
+            await load()
+        }
+        .onChange(of: isCurrent) { current in
+            if current { Task { await load() } }
+        }
+    }
+
+    private func load() async {
+        if true {
             if items.isEmpty, !request.shortcode.isEmpty,
                let cached = ResolvedCache.shared.get(request.shortcode) {
                 // Upgrade-only: a post opened from the reels tab
@@ -384,6 +429,11 @@ private struct VideoPage: View {
                 playing = false
             }
         }
+        .onChange(of: isCurrent) { current in
+            // Only the visible page plays; neighbours stay paused.
+            if current { player?.play() } else { player?.pause() }
+            playing = current && (player?.rate ?? 0) > 0
+        }
         .onDisappear {
             player?.pause()
             player?.replaceCurrentItem(with: nil)
@@ -430,8 +480,36 @@ final class ResolvedCache {
 /// radius 24, padding 14/10, bottom safe+18: play 24,
 /// spacing 10, times 12, red slider. Image zoom max 5,
 /// decoded off the main thread.
+/// Swipe between downloaded files in the current Library filter.
+struct LocalPreviewPager: View {
+    var files: [LibraryFile]
+    var startId: String
+    @State private var index: Int
+
+    init(files: [LibraryFile], startId: String) {
+        self.files = files
+        self.startId = startId
+        _index = State(initialValue:
+            files.firstIndex { $0.id == startId } ?? 0)
+    }
+
+    var body: some View {
+        TabView(selection: $index) {
+            ForEach(Array(files.enumerated()), id: \.element.id) { pair in
+                LocalPreviewView(file: pair.element,
+                                 isCurrent: pair.offset == index)
+                    .tag(pair.offset)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .background(Color.black)
+        .ignoresSafeArea()
+    }
+}
+
 struct LocalPreviewView: View {
     var file: LibraryFile
+    var isCurrent: Bool = true
     @Environment(\.dismiss) private var dismiss
     @State private var showShare = false
     @State private var showControls = true
@@ -504,8 +582,10 @@ struct LocalPreviewView: View {
             if file.isVideo {
                 let newPlayer = AVPlayer(url: file.url)
                 player = newPlayer
-                newPlayer.play()
-                playing = true
+                if isCurrent {
+                    newPlayer.play()
+                    playing = true
+                }
                 while !Task.isCancelled {
                     if let item = newPlayer.currentItem {
                         let d = item.duration.seconds
@@ -520,6 +600,11 @@ struct LocalPreviewView: View {
             } else {
                 image = await Self.loadImage(file.url)
             }
+        }
+        .onChange(of: isCurrent) { current in
+            // Only the visible page plays; neighbours stay paused.
+            if current { player?.play() } else { player?.pause() }
+            playing = current && (player?.rate ?? 0) > 0
         }
         .onDisappear {
             player?.pause()

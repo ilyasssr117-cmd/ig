@@ -47,29 +47,28 @@ final class ImageLoader {
         let key = "\(urlString)|\(maxPixel)"
         if let hit = cache.object(forKey: key as NSString) { return hit }
 
+        // Lookup and insert under one lock: one request per key.
         // Detached: callers run on the main actor, and an
         // inherited-actor Task would decode on the main thread,
         // stalling taps while grids fill in.
-        // Lookup and insert under one lock: one request per key.
-        lock.lock()
-        if let existing = inFlight[key] {
-            lock.unlock()
-            return await existing.value
-        }
-        let task = Task<UIImage?, Never>.detached(priority: .userInitiated) { [session] in
-            guard let url = URL(string: urlString) else { return nil }
-            var request = URLRequest(url: url)
-            for (k, v) in Self.cdnHeaders {
-                request.setValue(v, forHTTPHeaderField: k)
+        let task: Task<UIImage?, Never> = lock.withLock {
+            if let existing = inFlight[key] { return existing }
+            let created = Task<UIImage?, Never>.detached(
+                    priority: .userInitiated) { [session] in
+                guard let url = URL(string: urlString) else { return nil }
+                var request = URLRequest(url: url)
+                for (k, v) in Self.cdnHeaders {
+                    request.setValue(v, forHTTPHeaderField: k)
+                }
+                guard let (data, response) = try? await session.data(for: request),
+                      ((response as? HTTPURLResponse)?.statusCode ?? 0) < 400,
+                      !data.isEmpty
+                else { return nil }
+                return Self.decode(data, maxPixel: maxPixel)
             }
-            guard let (data, response) = try? await session.data(for: request),
-                  ((response as? HTTPURLResponse)?.statusCode ?? 0) < 400,
-                  !data.isEmpty
-            else { return nil }
-            return Self.decode(data, maxPixel: maxPixel)
+            inFlight[key] = created
+            return created
         }
-        inFlight[key] = task
-        lock.unlock()
 
         let image = await task.value
         lock.withLock { _ = inFlight.removeValue(forKey: key) }

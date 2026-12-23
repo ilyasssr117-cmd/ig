@@ -166,11 +166,24 @@ final class Engine {
 
     private func graphqlSurface(_ shortcode: String, hint: MediaCategory) async throws -> [MediaItem] {
         var attempts: [(String, String, String, [String: Any])] = []
-        for (name, value) in harvestedSnapshot() where name.contains("PostRoot") {
-            let endpoint = name.contains("LoggedOut") ? "/api/graphql" : "/graphql/query"
-            attempts.append((endpoint, value.0, name, value.1))
-        }
         let mediaId = shortcodeToMediaId(shortcode)
+        // Harvested variables belong to the page they were taken
+        // from — replaying them verbatim asks Instagram for the
+        // PREVIOUS post (the preview stale-by-one bug). Retarget
+        // media_id/shortcode to this request, or skip the attempt.
+        for (name, value) in harvestedSnapshot() where name.contains("PostRoot") {
+            var variables = value.1
+            var retargeted = false
+            if variables["media_id"] != nil {
+                variables["media_id"] = mediaId; retargeted = true
+            }
+            if variables["shortcode"] != nil {
+                variables["shortcode"] = shortcode; retargeted = true
+            }
+            guard retargeted else { continue }
+            let endpoint = name.contains("LoggedOut") ? "/api/graphql" : "/graphql/query"
+            attempts.append((endpoint, value.0, name, variables))
+        }
         attempts.append(("/api/graphql", "28309390568695038",
                          "PolarisLoggedOutDesktopWWWPostRootContentQuery",
                          ["media_id": mediaId]))
@@ -197,6 +210,9 @@ final class Engine {
                 var seen = Set<String>()
                 collectMedia(data["data"] ?? data, into: &items,
                              seen: &seen, route: "graphql", hint: hint)
+                items.removeAll {
+                    !$0.shortcode.isEmpty && $0.shortcode != shortcode
+                }
                 if !items.isEmpty { return items }
             } catch let e as RouteClosed {
                 if e.status == 429 { break }
@@ -562,17 +578,22 @@ final class Engine {
             for (route, run) in active {
                 Task {
                     do {
-                        let items = try await run()
+                        // Filter foreign media BEFORE the race counts
+                        // it, so it cannot finish the race and then
+                        // be deleted, leaving nothing.
+                        let items = (try await run()).filter {
+                            $0.shortcode.isEmpty || $0.shortcode == shortcode
+                        }
                         let useful = expectVideo
                             ? items.contains { $0.isVideo }
                             : !items.isEmpty
                         self.router.mark(route, useful)
                         race.absorb(route: route, items: items,
-                                    expectedHint: self.expectedItems)
+                                    expectedHint: expectVideo ? 1 : self.expectedItems)
                     } catch {
                         self.router.mark(route, false)
                         race.absorb(route: route, items: [],
-                                    expectedHint: self.expectedItems)
+                                    expectedHint: expectVideo ? 1 : self.expectedItems)
                     }
                 }
             }
@@ -580,10 +601,19 @@ final class Engine {
         }
 
         func usable(_ items: [MediaItem]) -> [MediaItem] {
-            expectVideo ? items.filter { $0.isVideo } : items
+            // Strict target filter: surfaces can return suggested
+            // or neighbouring media alongside the post (that is
+            // how one reel preview gained a second page showing
+            // the previous reel). Carousel children may carry no
+            // shortcode; a different shortcode is never ours.
+            let ours = items.filter {
+                $0.shortcode.isEmpty || $0.shortcode == shortcode
+            }
+            return expectVideo ? ours.filter { $0.isVideo } : ours
         }
         lock.lock()
-        let expected = max(race.expected, expectedItems)
+        let expected = expectVideo ? max(1, minItems)
+            : max(race.expected, expectedItems)
         let wasGated = gated
         lock.unlock()
 
@@ -720,7 +750,19 @@ extension Engine {
     static func dropPoster(_ items: [MediaItem], expected: Int,
                            expectVideo: Bool) -> [MediaItem] {
         let videos = items.filter { $0.isVideo }
-        if expectVideo { return videos }
+        if expectVideo {
+            // One reel is one video: if surfaces disagreed, keep
+            // the most authoritative route's copy, never two pages.
+            if expected <= 1 && videos.count > 1 {
+                let trust = ["media_api", "graphql", "polaris_page",
+                             "embed_captioned", "embed"]
+                return [videos.min {
+                    (trust.firstIndex(of: $0.route) ?? 9)
+                        < (trust.firstIndex(of: $1.route) ?? 9)
+                }!]
+            }
+            return videos
+        }
         if expected <= 1 && videos.count == 1 && items.count > 1 {
             return videos
         }

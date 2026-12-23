@@ -18,6 +18,10 @@ struct ProfileView: View {
     @State private var mode: BulkMode = .all
     @State private var gridTab: GridTab = .posts
     @State private var preview: PreviewRequest?
+    @State private var pager: PreviewPager?
+    @State private var selecting = false
+    @State private var selectedPosts: Set<String> = []
+    @State private var suppressTapUntil = Date.distantPast
 
     private enum GridTab: String, CaseIterable {
         case posts, reels
@@ -84,6 +88,33 @@ struct ProfileView: View {
                                  labelOf: { $0.label }) { tab in
                             if tab == .reels { loadReelsIfNeeded() }
                         }
+                        if selecting {
+                            Spacer().frame(height: 12)
+                            HStack(spacing: 10) {
+                                Text("\(selectedPosts.count) selected")
+                                    .labelStyle()
+                                Spacer()
+                                Button("Done") {
+                                    selecting = false
+                                    selectedPosts.removeAll()
+                                }
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(Theme.red)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                                .buttonStyle(PressStyle())
+                            }
+                            .padding(.horizontal, 12)
+                            .background { GlassBackground(radius: 18) }
+                            Spacer().frame(height: 10)
+                            RedButton(
+                                label: working ? "Working…"
+                                    : "Download selected (\(selectedPosts.count))",
+                                icon: "arrow.down.circle.fill",
+                                busy: working || selectedPosts.isEmpty) {
+                                downloadSelected(info)
+                            }
+                        }
                         Spacer().frame(height: 12)
                         if grid.isEmpty && !loading {
                             Text("Nothing here").bodyStyle()
@@ -129,6 +160,9 @@ struct ProfileView: View {
         }
         .fullScreenCover(item: $preview) { request in
             PreviewView(request: request).id(request.id)
+        }
+        .fullScreenCover(item: $pager) { pager in
+            PreviewPagerView(pager: pager).id(pager.id)
         }
     }
 
@@ -247,12 +281,39 @@ struct ProfileView: View {
     }
 
     private func gridCell(_ post: GridPost, info: ProfileInfo) -> some View {
-        Button { openPost(post, info: info) } label: {
+        let isSelected = selectedPosts.contains(post.shortcode)
+        return Button {
+            guard Date() > suppressTapUntil else { return }
+            if selecting {
+                hapticSelection()
+                if isSelected { selectedPosts.remove(post.shortcode) }
+                else { selectedPosts.insert(post.shortcode) }
+            } else {
+                openPost(post, info: info)
+            }
+        } label: {
             ZStack(alignment: .topTrailing) {
                 Color.clear
                     .aspectRatio(1, contentMode: .fit)
                     .overlay { RemoteImage(post.thumbUrl, maxPixel: 500) }
                     .clipped()
+                if selecting {
+                    ZStack {
+                        Circle()
+                            .fill(isSelected ? Theme.redDark
+                                  : Color.black.opacity(0.45))
+                            .overlay(Circle().strokeBorder(
+                                Color.white.opacity(0.8), lineWidth: 1.2))
+                        if isSelected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                        }
+                    }
+                    .frame(width: 24, height: 24)
+                    .padding(6)
+                    .allowsHitTesting(false)
+                }
                 if post.isVideo || post.isCarousel {
                     Image(systemName: post.isCarousel
                           ? "square.stack.3d.up.fill" : "play.fill")
@@ -266,6 +327,12 @@ struct ProfileView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
+        .onLongPressGesture(minimumDuration: 0.45) {
+            suppressTapUntil = Date().addingTimeInterval(0.6)
+            hapticLight()
+            selecting = true
+            selectedPosts.insert(post.shortcode)
+        }
     }
 
     // MARK: - Actions
@@ -332,7 +399,7 @@ struct ProfileView: View {
         Task {
             let result = await state.engine.loadReels(info)
             guard loadId == request else { return }
-            reels = result
+            reels = result.isEmpty ? nil : result
             ImageLoader.shared.prefetch(
                 (reels ?? []).map { $0.thumbUrl }, maxPixel: 500)
             loading = false
@@ -346,12 +413,22 @@ struct ProfileView: View {
         }
     }
 
-    /// Tap = preview, instantly. Direct media opens as-is;
-    /// otherwise the poster shows while it resolves behind it.
+    /// Tap = preview, instantly, swipeable across the whole
+    /// current grid. Each page resolves only when shown.
     private func openPost(_ post: GridPost, info: ProfileInfo) {
+        let currentGrid = grid
+        let requests = currentGrid.map { makeRequest($0, info: info) }
+        let start = currentGrid.firstIndex {
+            $0.shortcode == post.shortcode
+        } ?? 0
+        pager = PreviewPager(requests: requests, startIndex: start)
+    }
+
+    private func makeRequest(_ post: GridPost,
+                             info: ProfileInfo) -> PreviewRequest {
         let category = post.category
         if post.directComplete {
-            preview = PreviewRequest(
+            return PreviewRequest(
                 shortcode: post.shortcode,
                 title: "@\(info.username)",
                 posterUrl: post.thumbUrl,
@@ -362,10 +439,9 @@ struct ProfileView: View {
                             thumbUrl: post.thumbUrl)
                 },
                 category: category)
-            return
         }
         let engine = state.engine
-        preview = PreviewRequest(
+        return PreviewRequest(
             shortcode: post.shortcode,
             title: "@\(info.username)",
             posterUrl: post.thumbUrl,
@@ -383,6 +459,50 @@ struct ProfileView: View {
                             thumbUrl: post.thumbUrl)
                 }
             })
+    }
+
+    /// Long-press selection: download exactly the chosen posts.
+    private func downloadSelected(_ info: ProfileInfo) {
+        guard !working, !selectedPosts.isEmpty else { return }
+        working = true
+        let targets = (posts + (reels ?? [])).filter {
+            selectedPosts.contains($0.shortcode)
+        }
+        var seen = Set<String>()
+        let unique = targets.filter { seen.insert($0.shortcode).inserted }
+        Task {
+            var saved = 0
+            for (index, post) in unique.enumerated() {
+                progress = "\(index + 1) / \(unique.count)"
+                var items = post.directComplete ? post.directItems : []
+                if items.isEmpty {
+                    if let result = try? await state.engine.resolvePost(
+                        post.shortcode, expectVideo: post.isVideo,
+                        hint: post.category) {
+                        items = result.items
+                    }
+                }
+                let tagged = items.map {
+                    $0.with(username: info.username,
+                            shortcode: post.shortcode,
+                            category: post.category,
+                            thumbUrl: post.thumbUrl)
+                }
+                guard !tagged.isEmpty else { continue }
+                let jobs = await DownloadManager.shared.downloadAll(tagged) { _, i in
+                    tagged.count == 1 ? post.shortcode
+                        : "\(post.shortcode)_\(i + 1)"
+                }
+                saved += jobs.filter { $0.savedVerified }.count
+            }
+            progress = ""
+            working = false
+            selecting = false
+            selectedPosts.removeAll()
+            ToastCenter.shared.show(
+                saved > 0 ? "Saved \(saved) to Library" : "Nothing saved")
+            if saved > 0 { hapticSuccess() }
+        }
     }
 
     private func openPhoto(_ info: ProfileInfo) {

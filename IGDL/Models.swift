@@ -80,6 +80,12 @@ struct MediaItem: Identifiable, Hashable {
         if let username, !username.isEmpty { copy.username = username }
         if let shortcode, !shortcode.isEmpty { copy.shortcode = shortcode }
         if let category { copy.category = copy.category.merged(with: category) }
+        // A picture is never a reel, whatever hint stamped it.
+        // (Bulk merged reels-tab edges over picture posts and
+        // their photos landed in the Reels folder.)
+        if copy.kind == .picture && copy.category == .reels {
+            copy.category = .posts
+        }
         if let thumbUrl, copy.thumbUrl.isEmpty { copy.thumbUrl = thumbUrl }
         return copy
     }

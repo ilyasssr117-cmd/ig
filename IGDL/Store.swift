@@ -175,6 +175,16 @@ func scanLibrary() -> [LibraryFile] {
             category: category,
             username: username))
     }
+    // Self-heal: pictures bulk once filed under Reels move back
+    // to Posts. A picture is never a reel.
+    for i in files.indices
+    where files[i].category == .reels && !files[i].isVideo {
+        if let moved = moveLibraryFile(files[i], to: .posts,
+                                       username: files[i].username) {
+            files[i].url = moved
+            files[i].category = .posts
+        }
+    }
     files.sort { $0.modified > $1.modified }
     return files
 }

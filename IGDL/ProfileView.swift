@@ -270,12 +270,16 @@ struct ProfileView: View {
 
     // MARK: - Actions
 
+    @State private var loadId = UUID()
+
     private func load() {
         guard let username = parseUsername(field) else {
             ToastCenter.shared.show("Enter a username")
             return
         }
         loading = true
+        let request = UUID()
+        loadId = request
         info = nil
         posts = []
         reels = nil
@@ -283,6 +287,7 @@ struct ProfileView: View {
         Task {
             do {
                 let loaded = try await state.engine.loadProfile(username)
+                guard loadId == request else { return }
                 info = loaded.info
                 posts = loaded.posts
                 cursor = loaded.cursor
@@ -291,6 +296,7 @@ struct ProfileView: View {
                     loaded.posts.map { $0.thumbUrl }, maxPixel: 500)
                 hapticSuccess()
             } catch {
+                guard loadId == request else { return }
                 ToastCenter.shared.show("Could not open @\(username)")
             }
             loading = false
@@ -300,21 +306,27 @@ struct ProfileView: View {
     private func loadMore() {
         guard let info, hasNext, !loading else { return }
         loading = true
+        let request = loadId
         Task {
             let next = await state.engine.nextPage(info, cursor: cursor)
+            guard loadId == request else { return }
             let known = Set(posts.map { $0.shortcode })
             posts += next.posts.filter { !known.contains($0.shortcode) }
             cursor = next.cursor
             hasNext = next.hasNext
             loading = false
+            if gridTab == .reels { loadReelsIfNeeded() }
         }
     }
 
     private func loadReelsIfNeeded() {
         guard let info, reels == nil, !loading else { return }
         loading = true
+        let request = loadId
         Task {
-            reels = await state.engine.loadReels(info)
+            let result = await state.engine.loadReels(info)
+            guard loadId == request else { return }
+            reels = result
             ImageLoader.shared.prefetch(
                 (reels ?? []).map { $0.thumbUrl }, maxPixel: 500)
             loading = false
@@ -509,13 +521,17 @@ struct ProfileView: View {
                 if Store.shared.isDone(info.username, post.shortcode) { continue }
                 progress = "\(index + 1) / \(targets.count)"
                 var items = post.directItems.filter { bulkMode.accepts($0.kind) }
+                var complete = items.count == post.directItems.count
                 if items.isEmpty || post.isCarousel {
                     if let result = try? await state.engine.resolvePost(
                         post.shortcode,
                         expectVideo: post.isVideo && bulkMode == .videos,
                         hint: post.category) {
                         items = result.items.filter { bulkMode.accepts($0.kind) }
+                        complete = result.items.count >= result.expected
+                            && items.count == result.items.count
                     } else {
+                        complete = false
                         items = []
                     }
                 }
@@ -532,6 +548,8 @@ struct ProfileView: View {
                 let verified = jobs.filter { $0.savedVerified }.count
                 if verified > 0 {
                     saved += verified
+                }
+                if complete && verified == jobs.count {
                     Store.shared.markDone(info.username, post.shortcode)
                 }
             }

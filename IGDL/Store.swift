@@ -30,7 +30,7 @@ final class Store: ObservableObject {
         saveToPhotos = defaults.bool(forKey: "saveToPhotos")
         dark = defaults.object(forKey: "dark") as? Bool ?? true
         glass = defaults.object(forKey: "glass") as? Bool ?? true
-        if let data = defaults.data(forKey: "bulkDone"),
+        if let data = defaults.data(forKey: "bulkDone2"),
            let decoded = try? JSONDecoder().decode(
                [String: [String]].self, from: data) {
             done = decoded.mapValues { Set($0) }
@@ -55,6 +55,23 @@ final class Store: ObservableObject {
 
     func markDone(_ username: String, _ shortcode: String) {
         done[username.lowercased(), default: []].insert(shortcode)
+        scheduleDoneSave()
+    }
+
+    /// Deleted files must be downloadable again.
+    func forgetDone(_ stems: [String]) {
+        let codes = Set(stems + stems.map {
+            $0.replacingOccurrences(of: "_\\d+$", with: "", options: .regularExpression) })
+        done = done.mapValues { $0.subtracting(codes) }
+        scheduleDoneSave()
+    }
+
+    func clearDone() {
+        done = [:]
+        scheduleDoneSave()
+    }
+
+    private func scheduleDoneSave() {
         // Debounced: encoding the whole dict per post in a bulk
         // loop is main-thread work that grows with history.
         doneSaveTask?.cancel()
@@ -65,7 +82,7 @@ final class Store: ObservableObject {
             let data = await Task.detached(priority: .utility) {
                 try? JSONEncoder().encode(snapshot)
             }.value
-            if let data { self.defaults.set(data, forKey: "bulkDone") }
+            if let data { self.defaults.set(data, forKey: "bulkDone2") }
         }
     }
 }
@@ -80,6 +97,25 @@ func libraryRoot() -> URL {
     try? FileManager.default.createDirectory(
         at: root, withIntermediateDirectories: true)
     return root
+}
+
+/// Path components of `url` relative to the library root.
+/// The enumerator returns /private/var/... while libraryRoot()
+/// is /var/... (symlink), so a plain prefix strip fails and
+/// every file parsed as username "private", category Posts —
+/// reels included. Resolve symlinks on both sides, and fall
+/// back to the last IGDL component.
+func libraryRelativeParts(_ url: URL) -> [String] {
+    let rootParts = libraryRoot().resolvingSymlinksInPath().pathComponents
+    let parts = url.resolvingSymlinksInPath().pathComponents
+    if parts.count > rootParts.count,
+       Array(parts.prefix(rootParts.count)) == rootParts {
+        return Array(parts.dropFirst(rootParts.count))
+    }
+    if let i = parts.lastIndex(of: "IGDL"), i + 1 < parts.count {
+        return Array(parts.dropFirst(i + 1))
+    }
+    return [url.lastPathComponent]
 }
 
 struct LibraryFile: Identifiable {
@@ -122,9 +158,7 @@ func scanLibrary() -> [LibraryFile] {
         let size = values?.fileSize ?? 0
         if size == 0 { continue }
 
-        let relative = url.path.replacingOccurrences(
-            of: root.path + "/", with: "")
-        let parts = relative.split(separator: "/").map(String.init)
+        let parts = libraryRelativeParts(url)
         var category = MediaCategory.posts
         var username = ""
         if let first = parts.first,
@@ -161,7 +195,7 @@ func verifiedOnDisk(_ url: URL) -> Bool {
 // IGDL/.igdl-index.json; scanLibrary skips hidden/non-media
 // files, so it never appears in the grid.
 
-private let indexLock = NSLock()
+private let indexQueue = DispatchQueue(label: "igdl.index", qos: .utility)
 
 private func indexURL() -> URL {
     libraryRoot().appendingPathComponent(".igdl-index.json")
@@ -182,10 +216,8 @@ private func writeIndex(_ index: [String: [String: String]]) {
 }
 
 func recordInIndex(file: URL, item: MediaItem, source: String) {
-    let root = libraryRoot().path + "/"
-    let relative = file.path.hasPrefix(root)
-        ? String(file.path.dropFirst(root.count)) : file.lastPathComponent
-    indexLock.lock()
+    let relative = libraryRelativeParts(file).joined(separator: "/")
+    indexQueue.async {
     var index = readIndex()
     index[relative] = [
         "category": item.category.rawValue,
@@ -195,7 +227,7 @@ func recordInIndex(file: URL, item: MediaItem, source: String) {
         "source": source,
     ]
     writeIndex(index)
-    indexLock.unlock()
+    }
 }
 
 private func recordMovedInIndex(file: URL, category: MediaCategory,
@@ -225,7 +257,8 @@ func moveLibraryFile(_ file: LibraryFile, to category: MediaCategory,
     if verifiedOnDisk(target) {
         let existing = (try? target.resourceValues(
             forKeys: [.fileSizeKey]))?.fileSize ?? 0
-        if existing == file.size {
+        if existing == file.size,
+           fm.contentsEqual(atPath: file.url.path, andPath: target.path) {
             try? fm.removeItem(at: file.url)
             return target
         }
@@ -285,8 +318,8 @@ func reclassifyExisting(shortcodes: Set<String>, to category: MediaCategory,
 func migrateLegacyLibrary(engine: Engine) async -> Int {
     var moved = 0
     let defaults = UserDefaults.standard
-    var checked = Set(defaults.stringArray(forKey: "legacyChecked") ?? [])
-    var attempts = defaults.dictionary(forKey: "legacyAttempts")
+    var checked = Set(defaults.stringArray(forKey: "legacyChecked2") ?? [])
+    var attempts = defaults.dictionary(forKey: "legacyAttempts2")
         as? [String: Int] ?? [:]
 
     // Marker + legacy-flat pass (offline, instant).
@@ -308,10 +341,7 @@ func migrateLegacyLibrary(engine: Engine) async -> Int {
         }
         // Legacy flat folder: first component was a username, not
         // a category. Normalise into posts/<username>/.
-        let root = libraryRoot().path + "/"
-        let relative = file.url.path.hasPrefix(root)
-            ? String(file.url.path.dropFirst(root.count)) : file.name
-        let first = relative.split(separator: "/").first.map(String.init) ?? ""
+        let first = libraryRelativeParts(file.url).first ?? ""
         if MediaCategory(rawValue: first) == nil && !file.username.isEmpty {
             if let target = moveLibraryFile(file, to: .posts,
                                             username: file.username) {
@@ -343,7 +373,10 @@ func migrateLegacyLibrary(engine: Engine) async -> Int {
             attempts[code, default: 0] += 1
             continue
         }
-        checked.insert(code)
+        // Only remember an answer the metadata actually proved.
+        let proved = items.allSatisfy {
+            !$0.isVideo || $0.category != .posts || !$0.productType.isEmpty }
+        if proved { checked.insert(code) } else { attempts[code, default: 0] += 1 }
         if items.contains(where: { $0.category == .reels }) {
             for file in files {
                 if let target = moveLibraryFile(file, to: .reels,
@@ -358,8 +391,8 @@ func migrateLegacyLibrary(engine: Engine) async -> Int {
         // Be gentle: one resolve at a time, small gap between.
         try? await Task.sleep(nanoseconds: 300_000_000)
     }
-    defaults.set(Array(checked), forKey: "legacyChecked")
-    defaults.set(attempts, forKey: "legacyAttempts")
+    defaults.set(Array(checked), forKey: "legacyChecked2")
+    defaults.set(attempts, forKey: "legacyAttempts2")
     if moved > 0 { Store.shared.downloadsChanged() }
     return moved
 }

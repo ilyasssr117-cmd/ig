@@ -22,13 +22,8 @@ enum IgdlTab: Int, CaseIterable {
     }
 }
 
-/// Floating Liquid Glass dock. Indicator values copied from the
-/// NOIR dock the user pointed at: red 0.14 fill, red 0.28 rim
-/// 0.5, radius 23, horizontal padding 2, icon 21 scaling to
-/// 1.08, label 10.5 tracking 0.1 (active white w700, inactive
-/// #8E8E93 w500), spacing 3, glass padding 5, height 58,
-/// radius 28. (The IGDL Dart dock indicator is white 0.14 with
-/// a red label; the red capsule is the NOIR one he asked for.)
+/// Floating Liquid Glass dock. Indicator follows the Flutter
+/// original: white 0.14 capsule with a red label.
 ///
 /// One gesture for tap and drag, like Dart's onTapUp/onPan:
 /// touch down/up selects on release with no competing tap
@@ -54,10 +49,10 @@ struct Dock: View {
 
             ZStack(alignment: .topLeading) {
                 RoundedRectangle(cornerRadius: 23, style: .continuous)
-                    .fill(Theme.red.opacity(0.14))
+                    .fill(Color.white.opacity(0.14))
                     .overlay(
                         RoundedRectangle(cornerRadius: 23, style: .continuous)
-                            .strokeBorder(Theme.red.opacity(0.28),
+                            .strokeBorder(Color.white.opacity(0.28),
                                           lineWidth: 0.5))
                     .frame(width: slot - 4, height: Theme.dockHeight - 10)
                     .offset(x: indicatorX + 2)
@@ -92,7 +87,7 @@ struct Dock: View {
                                 .font(.system(size: 10.5,
                                               weight: active ? .bold : .medium))
                                 .tracking(0.1)
-                                .foregroundColor(active ? .white : Self.inactive)
+                                .foregroundColor(active ? Theme.red : Self.inactive)
                         }
                         .frame(width: slot, height: Theme.dockHeight - 10)
                         .contentShape(Rectangle())

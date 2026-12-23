@@ -44,6 +44,11 @@ struct PreviewView: View {
     }
     @State private var loading = false
     @State private var downloading = false
+    @State private var savedKeys: Set<String> = []
+
+    @State private var failed = false
+    @State private var attempt = 0
+    @State private var currentNow = false
 
     var body: some View {
         ZStack {
@@ -89,8 +94,14 @@ struct PreviewView: View {
                 if !items.isEmpty {
                     VStack(alignment: .center, spacing: 8) {
                         RedButton(
-                            label: downloading ? "Downloading…" : "Download",
-                            icon: "arrow.down.circle.fill",
+                            label: downloading ? "Downloading…"
+                                : (savedKeys.contains(
+                                    items[min(index, items.count - 1)].key)
+                                   ? "Saved" : "Download"),
+                            icon: savedKeys.contains(
+                                items[min(index, items.count - 1)].key)
+                                ? "checkmark.circle.fill"
+                                : "arrow.down.circle.fill",
                             busy: downloading
                         ) {
                             download([items[min(index, items.count - 1)]])
@@ -153,6 +164,9 @@ struct PreviewView: View {
                 return selection.count > 1 ? "\(base)_\(i + 1)" : base
             }
             downloading = false
+            for job in jobs where job.savedVerified {
+                savedKeys.insert(job.item.key)
+            }
             let saved = jobs.filter { $0.savedVerified }.count
             if saved == jobs.count && saved > 0 {
                 ToastCenter.shared.show("Saved to Library")
@@ -294,7 +308,12 @@ private struct VideoPage: View {
                 PlayerLayerView(player: player)
                     .opacity(ready ? 1 : 0)
             }
-            if !ready {
+            if failed {
+                Button("Retry") { attempt += 1 }
+                    .foregroundColor(.white)
+                    .frame(minWidth: 88, minHeight: 44)
+                    .background(Theme.redDark, in: Capsule())
+            } else if !ready {
                 ProgressView().tint(.white)
             } else if !playing {
                 Image(systemName: "play.circle.fill")
@@ -309,8 +328,14 @@ private struct VideoPage: View {
             if playing { player.pause() } else { player.play() }
             playing.toggle()
         }
-        .task(id: urlString) {
-            guard let url = URL(string: urlString) else { return }
+        .onAppear { currentNow = isCurrent }
+        .task(id: "\(urlString)#\(attempt)") {
+            failed = false
+            ready = false
+            guard let url = URL(string: urlString) else {
+                failed = true
+                return
+            }
             let asset = AVURLAsset(url: url, options: [
                 "AVURLAssetHTTPHeaderFieldsKey": ImageLoader.cdnHeaders,
             ])
@@ -330,8 +355,13 @@ private struct VideoPage: View {
                 }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
+            if Task.isCancelled {
+                NotificationCenter.default.removeObserver(loop)
+                return
+            }
             ready = item.status == .readyToPlay
-            if ready && isCurrent {
+            failed = !ready
+            if ready && currentNow {
                 newPlayer.play()
                 playing = true
             }
@@ -343,6 +373,7 @@ private struct VideoPage: View {
             NotificationCenter.default.removeObserver(loop)
         }
         .onChange(of: isCurrent) { current in
+            currentNow = current
             guard let player, ready else { return }
             if current {
                 player.play()
@@ -552,8 +583,13 @@ struct LocalPreviewView: View {
         return "\(total / 60):\(String(format: "%02d", total % 60))"
     }
 
+    @State private var saving = false
+
     private func saveToPhotos() {
+        guard !saving else { return }
+        saving = true
         Task {
+            defer { saving = false }
             let ok = await DownloadManager.saveToPhotos(
                 file.url, isVideo: file.isVideo)
             ToastCenter.shared.show(ok ? "Saved to Photos" : "Could not save.")

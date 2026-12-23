@@ -224,6 +224,7 @@ struct SoftButton: View {
         }
         .buttonStyle(PressStyle())
         .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.4)
     }
 }
 
@@ -253,7 +254,7 @@ struct Segments<T: Hashable>: View {
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(active ? .white : Theme.sub)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 34)
+                        .frame(height: 44)
                         .background {
                             if active {
                                 RoundedRectangle(cornerRadius: 10,

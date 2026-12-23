@@ -681,7 +681,10 @@ private final class RaceState {
         pending -= 1
         let complete = usableCount >= expected && usableCount > 0
         let authoritative = Engine.authoritativeRoutes.contains(route)
-        if complete && authoritative {
+        // A hint-stamped video is not proof: give metadata sources time.
+        let proved = merged.allSatisfy {
+            !$0.isVideo || $0.category != .posts || !$0.productType.isEmpty }
+        if complete && authoritative && (proved || pending <= 0) {
             lock.unlock()
             finish()
             return
@@ -691,10 +694,11 @@ private final class RaceState {
             startGrace = true
         }
         let drained = pending <= 0
+        let graceNanos: UInt64 = proved ? 3_000_000_000 : 6_000_000_000
         lock.unlock()
         if startGrace {
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                try? await Task.sleep(nanoseconds: graceNanos)
                 guard let self else { return }
                 self.lock.lock()
                 let stillComplete = self.usableCount >= self.expected

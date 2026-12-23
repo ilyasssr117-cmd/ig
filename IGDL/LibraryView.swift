@@ -233,7 +233,11 @@ struct LibraryView: View {
         }
     }
 
+    @State private var saving = false
+
     private func saveSelected() {
+        guard !saving else { return }
+        saving = true
         let chosen = selectedFiles
         Task {
             var ok = 0
@@ -246,6 +250,7 @@ struct LibraryView: View {
             ToastCenter.shared.show(
                 ok == chosen.count ? "Saved to Photos"
                     : "Saved \(ok) of \(chosen.count)")
+            saving = false
         }
     }
 
@@ -253,6 +258,8 @@ struct LibraryView: View {
         let chosen = selectedFiles
         selected.removeAll()
         selecting = false
+        Store.shared.forgetDone(chosen.map {
+            ($0.name as NSString).deletingPathExtension })
         Task.detached(priority: .userInitiated) {
             for file in chosen {
                 try? FileManager.default.removeItem(at: file.url)

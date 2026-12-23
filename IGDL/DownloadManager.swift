@@ -40,6 +40,7 @@ final class DownloadManager: NSObject, ObservableObject {
     @Published private(set) var jobs: [DownloadJob] = []
 
     private let maxParallel = 3
+    private var activeBatches = 0
     private var session: URLSession!
     private var continuations: [Int: CheckedContinuation<URL, Error>] = [:]
     private var jobByTask: [Int: UUID] = [:]
@@ -61,6 +62,9 @@ final class DownloadManager: NSObject, ObservableObject {
     @discardableResult
     func downloadAll(_ items: [MediaItem],
                      stemFor: (MediaItem, Int) -> String) async -> [DownloadJob] {
+        if activeBatches == 0 { clearFinished() }
+        activeBatches += 1
+        defer { activeBatches -= 1 }
         var batchIds: [UUID] = []
         for (index, item) in items.enumerated() {
             let job = DownloadJob(item: item, stem: stemFor(item, index))
@@ -137,7 +141,7 @@ final class DownloadManager: NSObject, ObservableObject {
         }
 
         // Skip existing only when it really is on disk.
-        if verifiedOnDisk(file) {
+        if verifiedOnDisk(file) && Self.isMedia(file, video: job.item.isVideo) {
             recordInIndex(file: file, item: job.item, source: "download")
             update(id) { $0.state = .skipped; $0.progress = 1 }
             Store.shared.downloadsChanged()
@@ -159,9 +163,9 @@ final class DownloadManager: NSObject, ObservableObject {
             let fm = FileManager.default
             try? fm.removeItem(at: part)
             try fm.moveItem(at: temp, to: part)
-            if !verifiedOnDisk(part) {
+            if !Self.isMedia(part, video: job.item.isVideo) {
                 try? fm.removeItem(at: part)
-                throw IgdlError("Empty file.")
+                throw IgdlError("Not a valid media file.")
             }
             try? fm.removeItem(at: file)
             try fm.moveItem(at: part, to: file)
@@ -191,6 +195,19 @@ final class DownloadManager: NSObject, ObservableObject {
             jobByTask[task.taskIdentifier] = jobId
             task.resume()
         }
+    }
+
+    /// Magic-byte check, so an HTML error page is never "Saved".
+    nonisolated static func isMedia(_ url: URL, video: Bool) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        let b = [UInt8]((try? handle.read(upToCount: 12)) ?? Data())
+        guard b.count == 12 else { return false }
+        func tag(_ at: Int) -> String { String(decoding: b[at..<at + 4], as: UTF8.self) }
+        if video { return ["ftyp", "moov", "mdat", "wide", "free"].contains(tag(4)) }
+        return (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF)
+            || b.starts(with: [0x89, 0x50, 0x4E, 0x47])
+            || (tag(0) == "RIFF" && tag(8) == "WEBP") || tag(4) == "ftyp"
     }
 
     // MARK: - Photos (only when the toggle is on)

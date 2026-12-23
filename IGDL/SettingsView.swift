@@ -63,6 +63,7 @@ struct SettingsView: View {
     }
 
     private func deleteAll() {
+        Store.shared.clearDone()
         Task.detached(priority: .userInitiated) {
             let root = libraryRoot()
             if let entries = try? FileManager.default.contentsOfDirectory(

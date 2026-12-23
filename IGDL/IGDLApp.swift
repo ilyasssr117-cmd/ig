@@ -62,6 +62,9 @@ struct RootView: View {
                 .offset(y: 14)
             ToastView()
         }
+        // The dock stays at the screen bottom; the keyboard
+        // covers it instead of pushing it up over the page.
+        .ignoresSafeArea(.keyboard, edges: .bottom)
     }
 }
 

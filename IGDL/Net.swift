@@ -40,6 +40,8 @@ final class Router {
     private var cooldownUntil: [String: Date] = [:]
     private var stats: [String: (ok: Int, fail: Int)] = [:]
     private(set) var lastUrl: String = ""
+    /// Identity the anonymous jar/cooldowns belong to; reset on switch.
+    private var identityId: String? = AccountStore.shared.activeId
 
     init(timeout: TimeInterval = 15) {
         let config = URLSessionConfiguration.ephemeral
@@ -147,9 +149,18 @@ final class Router {
         var allHeaders = headers(kind: kind, referer: referer)
         allHeaders.merge(extraHeaders) { _, new in new }
         if let host = url.host, hostIs(host, "instagram.com") {
+            // Optional saved account: its session cookies win over
+            // the anonymous jar. Anonymous stays the default.
+            let account = AccountStore.shared.activeCookies()
             lock.lock()
-            let jar = cookies
+            if identityId != AccountStore.shared.activeId {
+                identityId = AccountStore.shared.activeId
+                cookies = [:]
+                cooldownUntil = [:]
+            }
+            var jar = cookies
             lock.unlock()
+            jar.merge(account) { _, new in new }
             if !jar.isEmpty {
                 allHeaders["Cookie"] =
                     jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
@@ -185,6 +196,9 @@ final class Router {
             lock.lock()
             cooldownUntil[route] = Date().addingTimeInterval(wait)
             lock.unlock()
+            if AccountStore.shared.noteFailure(status: http.statusCode) {
+                lock.lock(); cooldownUntil = [:]; lock.unlock()
+            }
             throw RouteClosed(route: route, status: http.statusCode)
         }
         if http.statusCode >= 400 {
@@ -197,6 +211,7 @@ final class Router {
             lock.unlock()
             throw RouteClosed(route: route, status: 401)
         }
+        AccountStore.shared.noteSuccess()
         if data.count > maxPageBytes {
             mark(route, false)
             throw IgdlError("\(route): response too large")

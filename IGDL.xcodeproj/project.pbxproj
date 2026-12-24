@@ -185,8 +185,8 @@
 				2F181FC13244DB2BA14DF5AD /* PreviewView.swift in Sources */,
 				48914AE3DCE6FDEA6657F638 /* ProfileEngine.swift in Sources */,
 				D0226DBB003DA2F784951C7F /* ProfileView.swift in Sources */,
-				AA11BB22CC33DD44EE55FF01 /* Accounts.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF02 /* Accounts.swift */; };
-		BA54BDDCAE98A8851E0B35CB /* SettingsView.swift in Sources */,
+				AA11BB22CC33DD44EE55FF01 /* Accounts.swift in Sources */,
+				BA54BDDCAE98A8851E0B35CB /* SettingsView.swift in Sources */,
 				D9B4D1FF84CCF138E45AB762 /* Store.swift in Sources */,
 				04DE8236AA31B359340CD66B /* Theme.swift in Sources */,
 			);

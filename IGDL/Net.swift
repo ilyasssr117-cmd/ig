@@ -54,8 +54,23 @@ final class Router {
     }
 
     var csrf: String? {
+        if let account = AccountStore.shared.activeCookies()["csrftoken"] {
+            return account
+        }
         lock.lock(); defer { lock.unlock() }
         return cookies["csrftoken"]
+    }
+
+    /// Last HTTP status seen, for honest error messages.
+    private(set) var lastStatus: Int = 0
+
+    /// Drop the anonymous jar + cooldowns (stale/poisoned cookies
+    /// are the usual cause of "Could not open" on every profile).
+    func resetAnonymous() {
+        lock.lock()
+        cookies = [:]
+        cooldownUntil = [:]
+        lock.unlock()
     }
 
     func cooling(_ route: String) -> Bool {
@@ -125,8 +140,20 @@ final class Router {
             let first = part.split(separator: ";").first.map(String.init) ?? ""
             let trimmed = first.trimmingCharacters(in: .whitespaces)
             if let eq = trimmed.firstIndex(of: "="), eq > trimmed.startIndex {
-                cookies[String(trimmed[..<eq])] =
-                    String(trimmed[trimmed.index(after: eq)...])
+                let name = String(trimmed[..<eq])
+                let value = String(trimmed[trimmed.index(after: eq)...])
+                // Never let a logged-in response poison the
+                // anonymous jar: a stale sessionid here makes
+                // every later anonymous request fail as an
+                // invalid session ("Could not open @...").
+                if ["sessionid", "ds_user_id", "rur"].contains(name) {
+                    continue
+                }
+                if value.isEmpty {
+                    cookies.removeValue(forKey: name)
+                } else {
+                    cookies[name] = value
+                }
             }
         }
     }
@@ -189,7 +216,7 @@ final class Router {
         }
         absorbCookies(http, url: url)
         let finalUrl = http.url?.absoluteString ?? urlString
-        lock.lock(); lastUrl = finalUrl; lock.unlock()
+        lock.lock(); lastUrl = finalUrl; lastStatus = http.statusCode; lock.unlock()
 
         if [401, 403, 429].contains(http.statusCode) {
             let wait: TimeInterval = http.statusCode == 429 ? 600 : 1800

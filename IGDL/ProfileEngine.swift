@@ -201,9 +201,19 @@ extension Engine {
         return merged
     }
 
-    /// Load profile info + first grid page. Throws when Instagram
-    /// returns nothing anonymous for this username.
+    /// Load profile info + first grid page. On total failure,
+    /// drop the anonymous jar/cooldowns and retry once — a
+    /// poisoned cookie jar fails every profile the same way.
     func loadProfile(_ username: String) async throws -> LoadedProfile {
+        do {
+            return try await loadProfileOnce(username)
+        } catch {
+            router.resetAnonymous()
+            return try await loadProfileOnce(username)
+        }
+    }
+
+    private func loadProfileOnce(_ username: String) async throws -> LoadedProfile {
         var info: ProfileInfo?
         var timeline: [String: Any]?
 
@@ -273,7 +283,8 @@ extension Engine {
         }
 
         guard var profile = info else {
-            throw IgdlError("Could not open @\(username).")
+            throw IgdlError(
+                "Could not open @\(username). (HTTP \(router.lastStatus))")
         }
         // Posts count from the timeline connection itself.
         if let count = timeline?["count"] {

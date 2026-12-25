@@ -3,18 +3,9 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
-/// Library: everything downloaded. Filter is only
-/// Posts / Reels / Stories (user's rule; Dart filtered
-/// All/Pictures/Videos). Design values are Dart's
-/// library_page.dart: SectionHead LIBRARY/Downloads, spacing
-/// 6, body count, spacing 16, segments, selection glass bar
-/// radius 18 padding 12/8 spacing 14, grid 3 cols spacing 8
-/// ratio 0.8 radius 14, size Tag bottom-left 7, check circle
-/// 24 top-right 8. Video cells keep their generated thumbnail
-/// (Dart showed a placeholder; thumbnails are the Swift
-/// improvement he already uses) with the Dart glass play badge.
-/// Reload is async and coalesced; first open runs the legacy
-/// migration in the background.
+/// Local media collection with category filters, batch actions,
+/// preview, share and Photos export. Scanning is asynchronous
+/// and coalesced; legacy migration runs away from the UI thread.
 struct LibraryView: View {
     var isActive: Bool
     @ObservedObject private var store = Store.shared
@@ -41,7 +32,14 @@ struct LibraryView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .bottom) {
-                    SectionHead(overline: "Library", title: "Downloads")
+                    VStack(alignment: .leading, spacing: 7) {
+                        StudioMark(compact: true)
+                        StudioEyebrow(text: "YOUR COLLECTION")
+                        Text("Downloads")
+                            .font(.system(size: 31, weight: .black, design: .rounded))
+                            .tracking(-1.2)
+                            .foregroundColor(Theme.text)
+                    }
                     Spacer()
                     if !files.isEmpty {
                         Button(selecting ? "Done" : "Select") {
@@ -101,7 +99,7 @@ struct LibraryView: View {
             .padding(.top, 18)
             .padding(.bottom, Theme.dockInset)
         }
-        .background(Theme.bg)
+        .background { StudioBackdrop() }
         .refreshable { await reloadNow() }
         .onAppear {
             reload()
@@ -200,12 +198,17 @@ struct LibraryView: View {
                                            style: .continuous))
         }
         .buttonStyle(PressStyle())
-        .onLongPressGesture(minimumDuration: 0.45) {
-            suppressTapUntil = Date().addingTimeInterval(0.6)
-            hapticLight()
-            selecting = true
-            selected.insert(file.id)
-        }
+        .accessibilityLabel("\(file.isVideo ? "Video" : "Photo"), \(file.name), \(fmtBytes(file.size))")
+        .accessibilityHint("Opens saved media. Long press to select.")
+        // Simultaneous: plain onLongPressGesture makes the Button
+        // wait out the 0.45s recognizer before firing the tap.
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+                suppressTapUntil = Date().addingTimeInterval(0.6)
+                hapticLight()
+                selecting = true
+                selected.insert(file.id)
+            })
     }
 
     /// Coalesced async reload: a burst of download completions

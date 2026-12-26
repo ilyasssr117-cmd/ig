@@ -14,6 +14,8 @@ struct ProfileView: View {
     @State private var reels: [GridPost]?
     @State private var cursor = ""
     @State private var hasNext = false
+    @State private var reelCursor = ""
+    @State private var reelHasNext = false
     @State private var mode: BulkMode = .all
     @State private var gridTab: GridTab = .posts
     @State private var preview: PreviewRequest?
@@ -24,7 +26,7 @@ struct ProfileView: View {
 
     private enum GridTab: String, CaseIterable {
         case posts, reels
-        var label: String { self == .posts ? "Posts" : "Reels" }
+        var label: String { self == .posts ? "Posts" : "Videos" }
     }
 
     /// Posts = feed only. Reels = clips tab merged with clips
@@ -38,7 +40,7 @@ struct ProfileView: View {
             let reelCodes = Set((reels ?? []).filter(\.isClip).map(\.shortcode))
             return uniquePosts.filter { !$0.isClip && !reelCodes.contains($0.shortcode) }
         }
-        return uniqueGridPosts((reels ?? []).filter(\.isClip)
+        return uniqueGridPosts((reels ?? [])
                                + uniquePosts.filter(\.isClip))
     }
 
@@ -48,16 +50,13 @@ struct ProfileView: View {
                 HStack {
                     StudioMark(compact: true)
                     Spacer()
-                    StudioPill(title: "CREATOR SCAN", symbol: "viewfinder")
                 }
                 .padding(.bottom, 28)
-                StudioEyebrow(text: "CREATOR INTELLIGENCE")
-                Text("Explore a\nprofile.")
-                    .font(.system(size: 37, weight: .black, design: .rounded))
-                    .tracking(-1.5)
+                Text("Profile")
+                    .font(.system(size: 37, weight: .bold))
                     .foregroundColor(Theme.text)
                     .padding(.top, 9)
-                Text("Posts, clips and story collections — organized into one clean view.")
+                Text("Enter a username to see posts, reels and stories.")
                     .font(.system(size: 14, weight: .medium))
                     .foregroundColor(Theme.sub)
                     .lineSpacing(3)
@@ -68,9 +67,9 @@ struct ProfileView: View {
                     HStack(spacing: 9) {
                         Image(systemName: "at")
                             .font(.system(size: 17, weight: .bold))
-                            .foregroundColor(Theme.acid)
+                            .foregroundColor(Theme.accent)
                             .frame(width: 38, height: 42)
-                            .background(Theme.acid.opacity(0.09),
+                            .background(Theme.accent.opacity(0.09),
                                         in: RoundedRectangle(cornerRadius: 12))
                         TextField("Enter Instagram username", text: $field)
                             .foregroundColor(Theme.text)
@@ -81,10 +80,10 @@ struct ProfileView: View {
                             .onSubmit { load() }
                         Button { load() } label: {
                             Image(systemName: loading ? "hourglass" : "arrow.right")
-                                .font(.system(size: 16, weight: .black))
-                                .foregroundColor(.black)
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(.white)
                                 .frame(width: 44, height: 42)
-                                .background(Theme.acid,
+                                .background(Theme.accent,
                                             in: RoundedRectangle(cornerRadius: 12))
                         }
                         .buttonStyle(PressStyle())
@@ -135,7 +134,9 @@ struct ProfileView: View {
                         }
                         Spacer().frame(height: 12)
                         if grid.isEmpty && !loading {
-                            Text("Nothing here").bodyStyle()
+                            Text(info.isPrivate
+                                 ? "This account is private."
+                                 : "Nothing here").bodyStyle()
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 30)
                         } else {
@@ -148,6 +149,13 @@ struct ProfileView: View {
                                 ForEach(grid) { post in
                                     gridCell(post, info: info)
                                 }
+                            }
+                        }
+                        if gridTab == .reels && reelHasNext {
+                            Spacer().frame(height: 14)
+                            SoftButton(label: loading ? "Loading…" : "More videos",
+                                       enabled: !loading) {
+                                loadMoreReels()
                             }
                         }
                         if gridTab == .posts && hasNext {
@@ -198,7 +206,7 @@ struct ProfileView: View {
                             Circle().strokeBorder(
                                 LinearGradient(
                                     colors: [Theme.red,
-                                             Color(red: 1, green: 0.45, blue: 0.1)],
+                                             Theme.redDark],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing),
                                 lineWidth: 3))
@@ -247,7 +255,7 @@ struct ProfileView: View {
     private func stat(_ value: Int, _ label: String) -> some View {
         VStack(spacing: 2) {
             Text(fmtCount(value))
-                .font(.system(size: 21, weight: .black, design: .rounded))
+                .font(.system(size: 21, weight: .bold))
                 .foregroundColor(Theme.text)
             Text(label)
                 .font(.system(size: 14))
@@ -282,9 +290,8 @@ struct ProfileView: View {
     private func bulkSection(_ info: ProfileInfo) -> some View {
         StudioPanel(padding: 16, radius: 22) {
           VStack(alignment: .leading, spacing: 0) {
-            StudioEyebrow(text: "BATCH OPERATIONS")
             Text("Bulk download")
-                .font(.system(size: 19, weight: .bold, design: .rounded))
+                .font(.system(size: 19, weight: .bold))
                 .foregroundColor(Theme.text)
                 .padding(.top, 6)
             Spacer().frame(height: 12)
@@ -388,6 +395,8 @@ struct ProfileView: View {
         info = nil
         posts = []
         reels = nil
+        reelCursor = ""
+        reelHasNext = false
         gridTab = .posts
         Task {
             do {
@@ -397,9 +406,19 @@ struct ProfileView: View {
                 posts = loaded.posts
                 cursor = loaded.cursor
                 hasNext = loaded.hasNext
+                // Videos-only account: land on Videos instead of
+                // an empty Posts tab with a useless More button.
+                if loaded.posts.allSatisfy({ $0.isVideo })
+                    && loaded.info.posts > 0 {
+                    gridTab = .reels
+                    loadReelsIfNeeded()
+                }
                 ImageLoader.shared.prefetch(
                     loaded.posts.map { $0.thumbUrl }, maxPixel: 500)
                 hapticSuccess()
+            } catch let error as IgdlError {
+                guard loadId == request else { return }
+                ToastCenter.shared.show(error.message)
             } catch {
                 guard loadId == request else { return }
                 ToastCenter.shared.show("Could not open @\(username)")
@@ -415,29 +434,50 @@ struct ProfileView: View {
         Task {
             let next = await state.engine.nextPage(info, cursor: cursor)
             guard loadId == request else { return }
-            posts = uniqueGridPosts(posts + next.posts)
-            cursor = next.cursor
-            hasNext = next.hasNext
+            // An empty answer with no cursor is a failed request:
+            // keep the old cursor so "More" can be tried again.
+            if next.posts.isEmpty && next.cursor.isEmpty {
+                ToastCenter.shared.show("Could not load more. Try again.")
+            } else {
+                posts = uniqueGridPosts(posts + next.posts)
+                cursor = next.cursor
+                hasNext = next.hasNext
+            }
             loading = false
             if gridTab == .reels { loadReelsIfNeeded() }
         }
     }
 
     private func loadReelsIfNeeded() {
-        guard let info, reels == nil, !loading else { return }
+        if reels == nil { loadMoreReels() }
+    }
+
+    private func loadMoreReels() {
+        guard let info, !loading else { return }
         loading = true
         let request = loadId
         Task {
-            let result = await state.engine.loadReels(info)
+            let page = await state.engine.reelsPage(
+                info, cursor: reelCursor,
+                seen: Set((reels ?? []).map { $0.shortcode }))
             guard loadId == request else { return }
-            // Cache even an empty result: switching tabs must not repeat
-            // the same username request over and over.
-            reels = uniqueGridPosts(result)
-            ImageLoader.shared.prefetch(
-                (reels ?? []).map { $0.thumbUrl }, maxPixel: 500)
+            reels = uniqueGridPosts((reels ?? []) + page.posts)
+            if page.failed && page.posts.isEmpty {
+                // Keep cursor + button so the tap can be retried;
+                // a transient failure is not the end of the list.
+                reelHasNext = true
+            } else {
+                reelCursor = page.cursor
+                reelHasNext = page.hasNext
+            }
             loading = false
-            // Reels proved by the tab fix any older Posts copies.
-            let codes = Set((reels ?? []).map { $0.shortcode })
+            if page.failed && page.posts.isEmpty {
+                ToastCenter.shared.show("Could not load videos. Try again.")
+            }
+            ImageLoader.shared.prefetch(
+                page.posts.map { $0.thumbUrl }, maxPixel: 500)
+            // Only proven clips move older Posts copies to Reels.
+            let codes = Set(page.posts.filter(\.isClip).map { $0.shortcode })
             let user = info.username
             Task.detached(priority: .utility) {
                 reclassifyExisting(shortcodes: codes, to: .reels,
@@ -546,7 +586,7 @@ struct ProfileView: View {
             title: "@\(info.username)",
             posterUrl: best,
             items: best.isEmpty ? [] : [
-                MediaItem(kind: .picture, url: fullSizePic(best),
+                MediaItem(kind: .picture, url: best,
                           username: info.username, thumbUrl: best,
                           category: .posts),
             ])
@@ -636,18 +676,15 @@ struct ProfileView: View {
                 progress = "Collecting… \(all.count)"
             }
             if bulkMode != .pictures {
-                let loadedReels: [GridPost]
-                if let reels {
-                    loadedReels = reels
-                } else {
-                    loadedReels = await state.engine.loadReels(info)
-                    reels = loadedReels
-                }
+                let loadedReels = uniqueGridPosts(
+                    (reels ?? []) + (await state.engine.loadReels(info)))
+                reels = loadedReels
+                reelHasNext = false
                 // Merge by shortcode, reels copy upgrades the
                 // timeline copy. The old filter dropped the
                 // reels version, so bulk saved reels as posts.
                 all = uniqueGridPosts(all + loadedReels)
-                let codes = Set(loadedReels.map { $0.shortcode })
+                let codes = Set(loadedReels.filter(\.isClip).map { $0.shortcode })
                 let user = info.username
                 Task.detached(priority: .utility) {
                     reclassifyExisting(shortcodes: codes, to: .reels,

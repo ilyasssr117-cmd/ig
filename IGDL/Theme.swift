@@ -1,15 +1,15 @@
 import SwiftUI
 import UIKit
 
-/// IGDL design system, copied value-for-value from the Flutter
-/// original (lib/theme.dart + lib/widgets.dart): matte black,
-/// signal red, layered surfaces, Liquid Glass only on the
-/// control layer (dock, bars, toast, over-media buttons).
+/// IGDL Media Studio design tokens: ink surfaces, signal-red
+/// brand identity and the a single red accent. Dynamic
+/// colors preserve contrast in both system appearances.
 /// Light values are Dart's too; the Dark toggle drives the
 /// trait collection, so dynamic colors follow it.
 enum Theme {
-    static let red = Color(red: 1.0, green: 0x1E / 255, blue: 0x3C / 255)
-    static let redDark = Color(red: 0xD9 / 255, green: 0x04 / 255, blue: 0x29 / 255)
+    static let red = Color(red: 1.0, green: 0x2F / 255, blue: 0x55 / 255)
+    static let redDark = Color(red: 0xD9 / 255, green: 0x04 / 255, blue: 0x35 / 255)
+    static let accent = red
 
     private static func dyn(_ dark: (Int, Int, Int),
                             _ light: (Int, Int, Int)) -> Color {
@@ -21,7 +21,6 @@ enum Theme {
     }
 
     static let bg = dyn((0x0B, 0x0B, 0x0D), (0xFF, 0xFF, 0xFF))
-    static let groupBg = dyn((0x0B, 0x0B, 0x0D), (0xF2, 0xF2, 0xF7))
     static let surface = dyn((0x1A, 0x1A, 0x1E), (0xFF, 0xFF, 0xFF))
     static let surface2 = dyn((0x2C, 0x2C, 0x2E), (0xE5, 0xE5, 0xEA))
     static let fill = dyn((0x1D, 0x1D, 0x1F), (0xEE, 0xEE, 0xF0))
@@ -38,7 +37,6 @@ enum Theme {
     })
 
     // Radii (Dart Radii)
-    static let radiusPill: CGFloat = 999
     static let radiusDock: CGFloat = 28
     static let radiusButton: CGFloat = 16
     static let radiusCard: CGFloat = 18
@@ -64,11 +62,6 @@ enum Theme {
 // MARK: - Text styles (Dart N.*)
 
 extension View {
-    /// 32 / w700 / -0.6
-    func largeTitleStyle() -> some View {
-        font(.system(size: 32, weight: .bold)).tracking(-0.6)
-            .foregroundColor(Theme.text)
-    }
     /// 22 / w700 / -0.4
     func titleStyle() -> some View {
         font(.system(size: 22, weight: .bold)).tracking(-0.4)
@@ -272,23 +265,6 @@ struct Segments<T: Hashable>: View {
         .background(Theme.fill)
         .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
     }
-}
-
-/// Section header: red overline, spacing 3, title 22 w700.
-struct SectionHead: View {
-    var overline: String
-    var title: String
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(overline.uppercased()).overlineStyle()
-            Text(title).titleStyle()
-        }
-    }
-}
-
-struct SectionTitle: View {
-    var text: String
-    var body: some View { Text(text).titleStyle() }
 }
 
 /// Grouped card: surface, radius 18, clipped.

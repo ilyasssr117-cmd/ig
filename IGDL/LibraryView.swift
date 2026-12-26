@@ -34,10 +34,8 @@ struct LibraryView: View {
                 HStack(alignment: .bottom) {
                     VStack(alignment: .leading, spacing: 7) {
                         StudioMark(compact: true)
-                        StudioEyebrow(text: "YOUR COLLECTION")
                         Text("Downloads")
-                            .font(.system(size: 31, weight: .black, design: .rounded))
-                            .tracking(-1.2)
+                            .font(.system(size: 31, weight: .bold))
                             .foregroundColor(Theme.text)
                     }
                     Spacer()

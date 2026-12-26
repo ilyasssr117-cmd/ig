@@ -1,8 +1,7 @@
 import SwiftUI
 import UIKit
 
-/// Studio intake: a focused link-to-preview workflow with a
-/// distinctive media-workspace visual language. The preview
+/// Link-to-preview screen. The preview
 /// remains the decision point before anything is downloaded.
 struct DownloadView: View {
     @ObservedObject private var state = AppState.shared
@@ -20,25 +19,19 @@ struct DownloadView: View {
                     HStack {
                         StudioMark()
                         Spacer()
-                        StudioPill(title: busy ? "PROCESSING" : "READY TO CAPTURE",
-                                   symbol: busy ? "waveform" : "sparkle")
                     }
                     .padding(.bottom, 30)
 
-                    StudioEyebrow(text: "YOUR PERSONAL MEDIA STUDIO")
                     HStack(alignment: .firstTextBaseline, spacing: 0) {
-                        Text("Keep the\n")
+                        Text("Download")
                             .foregroundColor(Theme.text)
-                        + Text("moments.")
-                            .foregroundColor(Theme.acid)
                     }
-                    .font(.system(size: 43, weight: .black, design: .rounded))
-                    .tracking(-2.0)
+                    .font(.system(size: 43, weight: .bold))
                     .lineSpacing(-3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 12)
 
-                    Text("Drop an Instagram link. Preview the media. Save exactly what matters.")
+                    Text("Paste an Instagram link to preview and save it.")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundColor(Theme.sub)
                         .lineSpacing(4)
@@ -48,19 +41,12 @@ struct DownloadView: View {
 
                     StudioPanel(padding: 16, radius: 24) {
                         VStack(alignment: .leading, spacing: 14) {
-                            HStack {
-                                StudioEyebrow(text: "01 / LINK INTAKE", color: Theme.acid)
-                                Spacer()
-                                Image(systemName: "viewfinder")
-                                    .font(.system(size: 17, weight: .semibold))
-                                    .foregroundColor(Theme.sub)
-                            }
                             HStack(spacing: 10) {
                                 Image(systemName: "link")
                                     .font(.system(size: 16, weight: .semibold))
-                                    .foregroundColor(Theme.acid)
+                                    .foregroundColor(Theme.accent)
                                     .frame(width: 38, height: 42)
-                                    .background(Theme.acid.opacity(0.09),
+                                    .background(Theme.accent.opacity(0.09),
                                                 in: RoundedRectangle(cornerRadius: 12))
                                 TextField("Paste a link or @username", text: $field)
                                     .font(.system(size: 15, weight: .medium))
@@ -87,15 +73,11 @@ struct DownloadView: View {
                             .overlay(RoundedRectangle(cornerRadius: 17, style: .continuous)
                                 .strokeBorder(Theme.text.opacity(0.08), lineWidth: 0.8))
 
-                            StudioActionButton(title: busy ? "Reading the source" : "Open media preview",
+                            StudioActionButton(title: busy ? "Loading" : "Preview",
                                                symbol: "arrow.down.to.line",
                                                busy: busy) {
                                 get()
                             }
-                            Text("Preview first. Choose one item or save the complete set.")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(Theme.sub)
-                                .frame(maxWidth: .infinity, alignment: .center)
                         }
                     }
 
@@ -107,12 +89,11 @@ struct DownloadView: View {
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: "arrow.turn.down.right")
-                                    .foregroundColor(Theme.acid)
+                                    .foregroundColor(Theme.accent)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("LINK DETECTED")
-                                        .font(.system(size: 9, weight: .black, design: .rounded))
-                                        .tracking(1.3)
-                                        .foregroundColor(Theme.acid)
+                                    Text("Copied link")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(Theme.accent)
                                     Text("Open the copied Instagram link")
                                         .font(.system(size: 13, weight: .semibold))
                                         .foregroundColor(Theme.text)
@@ -124,26 +105,13 @@ struct DownloadView: View {
                             .padding(14)
                             .background(Theme.surface, in: RoundedRectangle(cornerRadius: 17))
                             .overlay(RoundedRectangle(cornerRadius: 17)
-                                .strokeBorder(Theme.acid.opacity(0.2), lineWidth: 0.8))
+                                .strokeBorder(Theme.accent.opacity(0.2), lineWidth: 0.8))
                         }
                         .buttonStyle(PressStyle())
                         .padding(.top, 12)
                     }
 
-                    HStack(spacing: 7) {
-                        StudioPill(title: "POST", symbol: "square")
-                        StudioPill(title: "REEL", symbol: "play.rectangle.fill", tint: Theme.red)
-                        StudioPill(title: "CAROUSEL", symbol: "square.stack.3d.up")
-                        StudioPill(title: "STORY", symbol: "circle.dashed", tint: Theme.electricBlue)
-                    }
-                    .padding(.top, 18)
 
-                    HStack(spacing: 0) {
-                        StudioMetric(value: "05", label: "Content types", symbol: "square.grid.2x2")
-                        StudioMetric(value: "01", label: "Preview flow", symbol: "sparkles")
-                        StudioMetric(value: "HD", label: "Media detail", symbol: "viewfinder")
-                    }
-                    .padding(.vertical, 20)
 
                     LiveTransfersPanel()
                 }
@@ -213,6 +181,13 @@ struct DownloadView: View {
                     link.value, expectVideo: hint == .reels, hint: hint) {
                     resolved = result.items
                 }
+                if resolved.isEmpty && !engine.router.rateLimited {
+                    engine.router.resetAnonymous()
+                    if let retry = try? await engine.resolvePost(
+                        link.value, expectVideo: hint == .reels, hint: hint) {
+                        resolved = retry.items
+                    }
+                }
             case .story:
                 resolved = await engine.stories(link.value)
             case .highlight:
@@ -222,7 +197,9 @@ struct DownloadView: View {
             }
             busy = false
             if resolved.isEmpty {
-                ToastCenter.shared.show("Could not get this. It may be private.")
+                ToastCenter.shared.show(engine.router.rateLimited
+                    ? "Instagram is limiting requests. Try again in a few minutes."
+                    : "Could not load this link. Please try again.")
                 return
             }
             // A reel proved by metadata also fixes any older
@@ -261,17 +238,17 @@ private struct LiveTransfersPanel: View {
                 StudioPanel(padding: 16) {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack {
-                            StudioEyebrow(text: "LIVE TRANSFERS", color: Theme.electricBlue)
+                            StudioEyebrow(text: "Downloading", color: Theme.red)
                             Spacer()
                             StudioPill(title: "\(active.count) ACTIVE",
                                        symbol: "arrow.down.circle.fill",
-                                       tint: Theme.electricBlue)
+                                       tint: Theme.red)
                         }
                         ForEach(active) { job in
                             VStack(alignment: .leading, spacing: 7) {
                                 HStack(spacing: 10) {
                                     Image(systemName: "arrow.down.doc")
-                                        .foregroundColor(Theme.acid)
+                                        .foregroundColor(Theme.accent)
                                     Text(job.title)
                                         .font(.system(size: 13, weight: .semibold))
                                         .foregroundColor(Theme.text)
@@ -279,9 +256,9 @@ private struct LiveTransfersPanel: View {
                                     Spacer()
                                     Text(job.progress >= 0
                                          ? "\(Int((job.progress * 100).rounded()))%" : "…")
-                                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                                        .font(.system(size: 12, weight: .bold))
                                         .monospacedDigit()
-                                        .foregroundColor(Theme.acid)
+                                        .foregroundColor(Theme.accent)
                                 }
                                 ThinProgress(value: job.progress)
                             }

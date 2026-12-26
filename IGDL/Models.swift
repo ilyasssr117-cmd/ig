@@ -158,6 +158,12 @@ struct ProfileInfo {
     /// Original URLs as Instagram returned them (display fallback).
     var picUrl: String = ""
     var picUrlHd: String = ""
+    /// Actual pixel dimensions of picUrlHd when Instagram reports
+    /// them (hd_profile_pic_url_info width/height). 0 = unknown.
+    var picWidth: Int = 0
+    var picHeight: Int = 0
+    /// Every distinct profile-picture URL seen, largest first.
+    var picUrls: [String] = []
     var posts: Int = 0
     var followers: Int = 0
     var following: Int = 0
@@ -171,11 +177,12 @@ struct ProfileInfo {
 
     var bestPic: String { picUrlHd.isEmpty ? picUrl : picUrlHd }
 
-    /// Display candidates, best first. The full-size (crop-stripped)
-    /// URL sometimes 404s, so the original stays in the chain.
+    /// Display/download candidates, largest first. URLs are used
+    /// exactly as Instagram signed them — never crop-stripped or
+    /// otherwise edited, which can invalidate the signature.
     var picCandidates: [String] {
         var out: [String] = []
-        for url in [fullSizePic(picUrlHd), picUrlHd, fullSizePic(picUrl), picUrl]
+        for url in picUrls + [picUrlHd, picUrl]
         where !url.isEmpty && !out.contains(url) {
             out.append(url)
         }
@@ -183,18 +190,41 @@ struct ProfileInfo {
     }
 }
 
-/// Instagram CDN profile URLs carry a size crop (s320x320,
-/// stp=dst-jpg_s320x320). Removing it returns the full-size
-/// original instead of the small thumbnail.
-func fullSizePic(_ url: String) -> String {
-    if url.isEmpty { return url }
-    var out = url.replacingOccurrences(
-        of: "/s[0-9]+x[0-9]+/", with: "/", options: .regularExpression)
-    out = out.replacingOccurrences(
-        of: "_s[0-9]+x[0-9]+", with: "", options: .regularExpression)
-    out = out.replacingOccurrences(
-        of: "/c[0-9.]+/", with: "/", options: .regularExpression)
-    return out
+/// Pixel size encoded in a CDN profile URL (s320x320 /
+/// stp=dst-jpg_s320x320), for RANKING candidates only. The URL
+/// itself is never modified.
+func picSizeFromUrl(_ url: String) -> (width: Int, height: Int) {
+    for pattern in ["/s([0-9]+)x([0-9]+)/", "_s([0-9]+)x([0-9]+)"] {
+        if let m = url.firstRegexMatch(pattern),
+           let w = url.group(m, 1), let h = url.group(m, 2),
+           let wi = Int(w), let hi = Int(h) {
+            return (wi, hi)
+        }
+    }
+    return (0, 0)
+}
+
+/// Largest profile-picture candidate by actual pixel area.
+/// Reported dimensions win; URL-encoded size is the fallback.
+/// Ties keep the earlier (more authoritative) candidate.
+func largestProfilePic(
+    _ candidates: [(url: String, width: Int, height: Int)]
+) -> (url: String, width: Int, height: Int)? {
+    var best: (url: String, width: Int, height: Int)?
+    var bestArea = -1
+    for c in candidates where !c.url.isEmpty {
+        var w = c.width, h = c.height
+        if w <= 0 || h <= 0 {
+            let parsed = picSizeFromUrl(c.url)
+            w = parsed.width; h = parsed.height
+        }
+        let area = w * h
+        if area > bestArea {
+            bestArea = area
+            best = (c.url, w, h)
+        }
+    }
+    return best
 }
 
 /// One post in a profile grid, before its media is resolved.
@@ -344,9 +374,37 @@ enum BulkMode: String, CaseIterable {
     }
 }
 
+/// Why an extraction failed, so the UI can say something true
+/// instead of one generic message for every cause.
+enum IgdlErrorKind: String {
+    case privateAccount   // account/post is private
+    case notFound         // deleted or never existed (404)
+    case rateLimited      // 429 / login wall / cooldown
+    case gated            // age/restriction gate, logged-out withheld
+    case responseChanged  // Instagram answered but shape changed
+    case noInternet       // transport failure / offline / timeout
+    case unknown
+}
+
 struct IgdlError: Error {
     var message: String
-    init(_ message: String) { self.message = message }
+    var kind: IgdlErrorKind = .unknown
+    init(_ message: String, kind: IgdlErrorKind = .unknown) {
+        self.message = message
+        self.kind = kind
+    }
+
+    static func userMessage(_ kind: IgdlErrorKind, subject: String) -> String {
+        switch kind {
+        case .privateAccount: return "\(subject) is private."
+        case .notFound: return "\(subject) was not found. It may have been deleted."
+        case .rateLimited: return "Instagram is rate-limiting requests. Wait a few minutes and try again."
+        case .gated: return "\(subject) is restricted and Instagram withholds it logged out."
+        case .responseChanged: return "Instagram changed its response. Try again, or update the app."
+        case .noInternet: return "No internet connection."
+        case .unknown: return "Could not load \(subject). Try again."
+        }
+    }
 }
 
 /// A surface is rate-limited / login-walled. Carries the HTTP status.
@@ -359,6 +417,8 @@ struct ResolveResult {
     var items: [MediaItem]
     var expected: Int = 0
     var gated: Bool = false
+    /// Set when items is empty: the most specific known reason.
+    var failure: IgdlError? = nil
 }
 
 // MARK: - JSON tree helpers (payloads are untyped, like in Dart)

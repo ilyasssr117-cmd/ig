@@ -5,8 +5,8 @@ enum IgdlTab: Int, CaseIterable {
 
     var label: String {
         switch self {
-        case .download: return "Studio"
-        case .profile: return "Creator"
+        case .download: return "Download"
+        case .profile: return "Profile"
         case .library: return "Library"
         case .settings: return "Settings"
         }
@@ -38,9 +38,9 @@ struct Dock: View {
             let slot = (geo.size.width - 10) / count
             ZStack(alignment: .leading) {
                 RoundedRectangle(cornerRadius: 19, style: .continuous)
-                    .fill(Theme.acid.opacity(0.12))
+                    .fill(Theme.accent.opacity(0.12))
                     .overlay(RoundedRectangle(cornerRadius: 19, style: .continuous)
-                        .strokeBorder(Theme.acid.opacity(0.24), lineWidth: 0.7))
+                        .strokeBorder(Theme.accent.opacity(0.24), lineWidth: 0.7))
                     .frame(width: slot - 4, height: Theme.dockHeight - 10)
                     .offset(x: CGFloat(tab.rawValue) * slot + 2)
                     .animation(.spring(response: 0.34, dampingFraction: 0.78), value: tab)
@@ -61,23 +61,21 @@ struct Dock: View {
                                 ZStack(alignment: .topTrailing) {
                                     Image(systemName: item.icon)
                                         .font(.system(size: 20, weight: .semibold))
-                                        .foregroundColor(active ? Theme.acid : Self.inactive)
+                                        .foregroundColor(active ? Theme.accent : Self.inactive)
                                         .scaleEffect(active ? 1.08 : 1)
                                     if item == .library && libraryBadge > 0 {
                                         Text("\(libraryBadge)")
-                                            .font(.system(size: 9, weight: .black, design: .rounded))
-                                            .foregroundColor(.black)
+                                            .font(.system(size: 9, weight: .bold))
+                                            .foregroundColor(.white)
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 2)
-                                            .background(Theme.acid, in: Capsule())
+                                            .background(Theme.accent, in: Capsule())
                                             .offset(x: 10, y: -6)
                                     }
                                 }
                                 Text(item.label)
-                                    .font(.system(size: 10, weight: active ? .black : .medium,
-                                                  design: .rounded))
-                                    .tracking(0.2)
-                                    .foregroundColor(active ? Theme.acid : Self.inactive)
+                                    .font(.system(size: 10, weight: active ? .black : .medium))
+                                    .foregroundColor(active ? Theme.accent : Self.inactive)
                             }
                             .frame(width: slot, height: Theme.dockHeight - 10)
                             .contentShape(Rectangle())

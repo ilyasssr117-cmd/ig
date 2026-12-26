@@ -23,25 +23,20 @@ private let clientHints: [String: String] = [
 let igAppId = "936619743392459"
 let maxPageBytes = 8 * 1024 * 1024
 
-func hostIs(_ host: String, _ domain: String) -> Bool {
-    host == domain || host.hasSuffix("." + domain)
-}
-
-func isCdnUrl(_ url: String) -> Bool {
-    let host = URL(string: url)?.host ?? ""
-    return hostIs(host, "fbcdn.net") || hostIs(host, "cdninstagram.com")
-}
-
 final class Router {
     private let session: URLSession
     private let lock = NSLock()
     /// Anonymous cookies (csrftoken, mid, ig_did, ...) by name.
     private var cookies: [String: String] = [:]
     private var cooldownUntil: [String: Date] = [:]
+    /// A 429 pauses all Instagram routes, not just the one that happened
+    /// to observe it. Switching accounts never clears this network-wide
+    /// backoff because the limit may be IP/device scoped.
+    private var globalCooldownUntil: Date = .distantPast
     private var stats: [String: (ok: Int, fail: Int)] = [:]
     private(set) var lastUrl: String = ""
     /// Identity the anonymous jar/cooldowns belong to; reset on switch.
-    private var identityId: String? = AccountStore.shared.activeId
+    private var identityId: String?
 
     init(timeout: TimeInterval = 15) {
         let config = URLSessionConfiguration.ephemeral
@@ -51,10 +46,11 @@ final class Router {
         config.httpCookieAcceptPolicy = .never
         config.urlCache = nil
         session = URLSession(configuration: config)
+        identityId = AccountStore.shared.sessionSnapshot().id
     }
 
     var csrf: String? {
-        if let account = AccountStore.shared.activeCookies()["csrftoken"] {
+        if let account = AccountStore.shared.sessionSnapshot().cookies["csrftoken"] {
             return account
         }
         lock.lock(); defer { lock.unlock() }
@@ -73,10 +69,15 @@ final class Router {
         lock.unlock()
     }
 
-    func cooling(_ route: String) -> Bool {
+    var rateLimited: Bool {
         lock.lock(); defer { lock.unlock() }
-        guard let until = cooldownUntil[route] else { return false }
-        return until > Date()
+        return globalCooldownUntil > Date()
+    }
+
+    func cooling(_ route: String, instagram: Bool = true) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        return (instagram && globalCooldownUntil > now) || (cooldownUntil[route] ?? .distantPast) > now
     }
 
     func mark(_ route: String, _ success: Bool) {
@@ -86,15 +87,22 @@ final class Router {
         stats[route] = s
     }
 
-    private func score(_ route: String) -> Int {
+    /// Observed success rate (Laplace-smoothed so one lucky
+    /// answer does not outrank a proven source).
+    func successRate(_ route: String) -> Double {
         let s = stats[route] ?? (ok: 0, fail: 0)
-        return s.ok * 2 - s.fail
+        return Double(s.ok + 1) / Double(s.ok + s.fail + 2)
+    }
+
+    private func score(_ route: String) -> Double {
+        successRate(route)
     }
 
     func order(_ routes: [String]) -> [String] {
         lock.lock(); defer { lock.unlock() }
+        let now = Date()
         return routes
-            .filter { (cooldownUntil[$0] ?? .distantPast) <= Date() }
+            .filter { (cooldownUntil[$0] ?? .distantPast) <= now }
             .sorted { score($0) > score($1) }
     }
 
@@ -166,22 +174,32 @@ final class Router {
         kind: String = "api",
         referer: String = "https://www.instagram.com/",
         form: [String: String]? = nil,
-        extraHeaders: [String: String] = [:]
+        extraHeaders: [String: String] = [:],
+        anonymous: Bool = false,
+        timeout: TimeInterval = 15
     ) async throws -> String {
-        if cooling(route) { throw RouteClosed(route: route, status: 429) }
         guard let url = URL(string: urlString) else {
             throw IgdlError("\(route): bad url")
         }
+        let isInstagram = url.host.map { hostIs($0, "instagram.com") } ?? false
+        if cooling(route, instagram: isInstagram) {
+            throw RouteClosed(route: route, status: 429)
+        }
         var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
         var allHeaders = headers(kind: kind, referer: referer)
         allHeaders.merge(extraHeaders) { _, new in new }
         if let host = url.host, hostIs(host, "instagram.com") {
             // Optional saved account: its session cookies win over
             // the anonymous jar. Anonymous stays the default.
-            let account = AccountStore.shared.activeCookies()
+            // Some surfaces (profile SSR) only carry the user
+            // blob logged-out; logged-in HTML breaks the parser.
+            // Those callers pass anonymous: true.
+            let accountSnapshot = AccountStore.shared.sessionSnapshot()
+            let account = anonymous ? [:] : accountSnapshot.cookies
             lock.lock()
-            if identityId != AccountStore.shared.activeId {
-                identityId = AccountStore.shared.activeId
+            if identityId != accountSnapshot.id {
+                identityId = accountSnapshot.id
                 cookies = [:]
                 cooldownUntil = [:]
             }
@@ -206,42 +224,62 @@ final class Router {
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request)
+        } catch let error as URLError {
+            mark(route, false)
+            // Offline, DNS, timeout and TLS failures are not
+            // Instagram saying no; report them as transport.
+            throw IgdlError("\(route): \(error.localizedDescription)",
+                            kind: .noInternet)
         } catch {
             mark(route, false)
-            throw IgdlError("\(route): network error")
+            throw IgdlError("\(route): network error", kind: .noInternet)
         }
         guard let http = response as? HTTPURLResponse else {
             mark(route, false)
-            throw IgdlError("\(route): network error")
+            throw IgdlError("\(route): network error", kind: .noInternet)
         }
         absorbCookies(http, url: url)
         let finalUrl = http.url?.absoluteString ?? urlString
         lock.lock(); lastUrl = finalUrl; lastStatus = http.statusCode; lock.unlock()
 
         if [401, 403, 429].contains(http.statusCode) {
-            let wait: TimeInterval = http.statusCode == 429 ? 600 : 1800
+            let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
+                .flatMap { TimeInterval($0) }
+            let wait: TimeInterval = http.statusCode == 429
+                ? min(max(retryAfter ?? 120, 30), 900) : 600
             lock.lock()
             cooldownUntil[route] = Date().addingTimeInterval(wait)
+            if http.statusCode == 429 && isInstagram {
+                globalCooldownUntil = max(globalCooldownUntil,
+                                          Date().addingTimeInterval(wait))
+            }
             lock.unlock()
-            if AccountStore.shared.noteFailure(status: http.statusCode) {
+            if http.statusCode == 401, isInstagram,
+               AccountStore.shared.noteFailure(status: 401) {
                 lock.lock(); cooldownUntil = [:]; lock.unlock()
             }
             throw RouteClosed(route: route, status: http.statusCode)
         }
         if http.statusCode >= 400 {
             mark(route, false)
-            throw IgdlError("\(route): HTTP \(http.statusCode)")
+            let kind: IgdlErrorKind = http.statusCode == 404
+                ? .notFound : .responseChanged
+            throw IgdlError("\(route): HTTP \(http.statusCode)", kind: kind)
         }
         if finalUrl.contains("/accounts/login") && route != "handshake" {
             lock.lock()
             cooldownUntil[route] = Date().addingTimeInterval(600)
             lock.unlock()
+            if AccountStore.shared.noteFailure(status: 401) {
+                lock.lock(); cooldownUntil = [:]; lock.unlock()
+            }
             throw RouteClosed(route: route, status: 401)
         }
-        AccountStore.shared.noteSuccess()
+        if isInstagram { AccountStore.shared.noteSuccess() }
         if data.count > maxPageBytes {
             mark(route, false)
-            throw IgdlError("\(route): response too large")
+            throw IgdlError("\(route): response too large",
+                            kind: .responseChanged)
         }
         return String(decoding: data, as: UTF8.self)
     }
@@ -266,31 +304,5 @@ extension String {
         }
         parts.append(ns.substring(from: last))
         return parts
-    }
-
-    func regexMatches(_ pattern: String,
-                      options: NSRegularExpression.Options = []) -> [NSTextCheckingResult] {
-        guard let re = try? NSRegularExpression(pattern: pattern, options: options)
-        else { return [] }
-        return re.matches(in: self, range: NSRange(location: 0, length: (self as NSString).length))
-    }
-
-    func firstRegexMatch(_ pattern: String,
-                         options: NSRegularExpression.Options = []) -> NSTextCheckingResult? {
-        regexMatches(pattern, options: options).first
-    }
-
-    func group(_ match: NSTextCheckingResult, _ index: Int) -> String? {
-        guard index < match.numberOfRanges else { return nil }
-        let range = match.range(at: index)
-        guard range.location != NSNotFound else { return nil }
-        return (self as NSString).substring(with: range)
-    }
-
-    var occurrences: (String) -> Int {
-        { needle in
-            guard !needle.isEmpty else { return 0 }
-            return components(separatedBy: needle).count - 1
-        }
     }
 }

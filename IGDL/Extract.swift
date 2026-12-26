@@ -252,6 +252,20 @@ func extractJsonBlobs(_ page: String) -> [Any] {
             blobs.append(parsed)
         }
     }
+    // Embed pages carry data as a double-escaped contextJSON
+    // string (legacy GraphSidecar/GraphVideo shape). Without
+    // decoding it, embed mining returns incomplete carousels
+    // and no reel video at all.
+    if let m = page.firstRegexMatch(
+        "\"contextJSON\"\\s*:\\s*\"(.*?)\"(?=\\s*[,}])",
+        options: [.dotMatchesLineSeparators]),
+       let escaped = page.group(m, 1),
+       let quoted = ("\"" + escaped + "\"").data(using: .utf8),
+       let inner = (try? JSONSerialization.jsonObject(
+           with: quoted, options: [.fragmentsAllowed])) as? String,
+       let parsed = parseJSON(inner) {
+        blobs.append(parsed)
+    }
     if !blobs.isEmpty { return blobs }
 
     let cleaned = cleanEscaped(page)
@@ -505,4 +519,36 @@ func classifyLink(_ text: String) -> (kind: LinkKind, value: String) {
     }
     if let user = parseUsername(t) { return (.profile, user) }
     return (.unknown, "")
+}
+
+// MARK: - Shared helpers (also compiled by the tests)
+
+func hostIs(_ host: String, _ domain: String) -> Bool {
+    host == domain || host.hasSuffix("." + domain)
+}
+
+func isCdnUrl(_ url: String) -> Bool {
+    let host = URL(string: url)?.host ?? ""
+    return hostIs(host, "fbcdn.net") || hostIs(host, "cdninstagram.com")
+}
+
+extension String {
+    func regexMatches(_ pattern: String,
+                      options: NSRegularExpression.Options = []) -> [NSTextCheckingResult] {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: options)
+        else { return [] }
+        return re.matches(in: self, range: NSRange(location: 0, length: (self as NSString).length))
+    }
+
+    func firstRegexMatch(_ pattern: String,
+                         options: NSRegularExpression.Options = []) -> NSTextCheckingResult? {
+        regexMatches(pattern, options: options).first
+    }
+
+    func group(_ match: NSTextCheckingResult, _ index: Int) -> String? {
+        guard index < match.numberOfRanges else { return nil }
+        let range = match.range(at: index)
+        guard range.location != NSNotFound else { return nil }
+        return (self as NSString).substring(with: range)
+    }
 }

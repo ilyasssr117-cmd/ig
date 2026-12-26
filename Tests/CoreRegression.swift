@@ -1,28 +1,5 @@
 import Foundation
 
-extension String {
-    func regexMatches(_ pattern: String,
-                      options: NSRegularExpression.Options = []) -> [NSTextCheckingResult] {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return [] }
-        return regex.matches(in: self, range: NSRange(location: 0, length: (self as NSString).length))
-    }
-    func firstRegexMatch(_ pattern: String,
-                         options: NSRegularExpression.Options = []) -> NSTextCheckingResult? {
-        regexMatches(pattern, options: options).first
-    }
-    func group(_ match: NSTextCheckingResult, _ index: Int) -> String? {
-        guard index < match.numberOfRanges else { return nil }
-        let range = match.range(at: index)
-        guard range.location != NSNotFound else { return nil }
-        return (self as NSString).substring(with: range)
-    }
-}
-
-func isCdnUrl(_ value: String) -> Bool {
-    guard let host = URL(string: value)?.host?.lowercased() else { return false }
-    return host.contains("cdninstagram.com") || host.contains("fbcdn.net")
-}
-
 @main
 struct CoreRegression {
     static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
@@ -207,6 +184,51 @@ struct CoreRegression {
                                        targetCode: "TargetPost1", hint: .posts)
         expect(mixedItems.count == 2,
                "Suggested media in page payload does not enter the post preview")
+
+        expect(isCdnUrl("https://scontent.cdninstagram.com/a.jpg")
+               && !isCdnUrl("https://cdninstagram.com.evil.example/a.jpg")
+               && !isCdnUrl("https://evilfbcdn.net/a.jpg"),
+               "Lookalike CDN hosts are rejected")
+
+        // HD profile picture: largest actual dimensions win,
+        // signed URLs are never edited.
+        let picPick = largestProfilePic([
+            (url: "https://scontent.cdninstagram.com/v/t51/s150x150/pic.jpg?stp=dst-jpg_s150x150&_nc_cat=1", width: 0, height: 0),
+            (url: "https://scontent.cdninstagram.com/v/t51/pic_hd.jpg?_nc_cat=1", width: 1080, height: 1080),
+            (url: "https://scontent.cdninstagram.com/v/t51/s320x320/pic.jpg?stp=dst-jpg_s320x320", width: 0, height: 0),
+        ])
+        expect(picPick?.width == 1080, "HD profile pic picks largest reported dimensions")
+        expect(picPick?.url.contains("pic_hd.jpg?_nc_cat=1") == true,
+               "Profile pic URL is used exactly as signed")
+        let urlOnlyPick = largestProfilePic([
+            (url: "https://scontent.cdninstagram.com/s150x150/a.jpg", width: 0, height: 0),
+            (url: "https://scontent.cdninstagram.com/s1080x1080/a.jpg", width: 0, height: 0),
+        ])
+        expect(urlOnlyPick?.width == 1080, "URL-encoded pic size ranks candidates")
+        var profile = ProfileInfo(username: "fixture")
+        profile.picUrl = "https://scontent.cdninstagram.com/s150x150/a.jpg?x=1"
+        profile.picUrlHd = "https://scontent.cdninstagram.com/hd.jpg?x=1"
+        profile.picUrls = [profile.picUrlHd, profile.picUrl]
+        expect(profile.picCandidates.first == profile.picUrlHd
+               && profile.picCandidates.count == 2,
+               "Pic candidates are HD-first and unedited")
+
+        // Sanitized saved-response fixture shape (hd pic fields).
+        let userFixture = #"{"user":{"username":"fixture","hd_profile_pic_url_info":{"url":"https://scontent.cdninstagram.com/hd.jpg","width":1080,"height":1080},"profile_pic_url":"https://scontent.cdninstagram.com/s150x150/a.jpg"}}"#
+        let fixtureData = userFixture.data(using: .utf8)!
+        let fixtureJson = (try? JSONSerialization.jsonObject(with: fixtureData)) as? [String: Any]
+        let fixtureUser = jDict(fixtureJson?["user"])
+        let fixtureHd = jDict(fixtureUser?["hd_profile_pic_url_info"])
+        expect(safeInt(fixtureHd?["width"]) == 1080,
+               "Saved-response fixture carries HD pic dimensions")
+
+        // Error taxonomy messages stay distinct.
+        expect(IgdlError.userMessage(.privateAccount, subject: "@x")
+               != IgdlError.userMessage(.rateLimited, subject: "@x"),
+               "Private and rate-limit errors read differently")
+        expect(IgdlError.userMessage(.noInternet, subject: "@x")
+               .contains("internet"),
+               "Offline error names the connection")
 
         print("All core regression checks passed.")
     }

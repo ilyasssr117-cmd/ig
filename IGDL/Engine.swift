@@ -150,7 +150,11 @@ final class Engine {
            parsed["data"] == nil {
             let messages = errors.compactMap { jDict($0) }
                 .map { jStr($0["message"]) }.prefix(3).joined(separator: "; ")
-            throw IgdlError("\(route): GraphQL errors: \(messages)")
+            // A stale LSD token poisons every later GraphQL call;
+            // drop it so the next attempt re-handshakes.
+            lock.lock(); lsd = ""; lock.unlock()
+            throw IgdlError("\(route): GraphQL errors: \(messages)",
+                            kind: .responseChanged)
         }
         return parsed
     }
@@ -159,9 +163,23 @@ final class Engine {
 
     private func polarisPage(_ shortcode: String, hint: MediaCategory,
                              context: ResolveContext) async throws -> [MediaItem] {
-        for path in ["/p/\(shortcode)/", "/reel/\(shortcode)/"] {
-            let page = try await router.fetch(
-                "polaris_page", "https://www.instagram.com\(path)", kind: "page")
+        let paths = hint == .reels
+            ? ["/reel/\(shortcode)/", "/p/\(shortcode)/"]
+            : ["/p/\(shortcode)/", "/reel/\(shortcode)/"]
+        var lastError: Error?
+        for path in paths {
+            let page: String
+            do {
+                page = try await router.fetch(
+                    "polaris_page", "https://www.instagram.com\(path)",
+                    kind: "page", timeout: 12)
+            } catch {
+                // A 404/redirect on /p/ must not stop /reel/ (and
+                // vice versa): reels answered only on one shape
+                // were failing outright.
+                lastError = error
+                continue
+            }
             harvestPreloaders(page)
             context.noteExpected(expectedCarouselCount(page))
             let items = itemsFromHtml(page, route: "polaris_page",
@@ -173,6 +191,7 @@ final class Engine {
             }
             if !items.isEmpty { return items }
         }
+        if let lastError { throw lastError }
         return []
     }
 
@@ -202,12 +221,17 @@ final class Engine {
         attempts.append(("/api/graphql", "27130156389949648",
                          "PolarisLoggedOutDesktopWWWPostRootContentQuery",
                          ["media_id": mediaId]))
-        attempts.append(("/graphql/query", "28210188581965596",
+        attempts.append(("/api/graphql", "40693347346977537",
+                         "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+                         ["media_id": mediaId]))
+        if AccountStore.shared.sessionSnapshot().id != nil {
+            attempts.append(("/graphql/query", "28210188581965596",
                          "PolarisPostRootQuery",
                          ["shortcode": shortcode,
                           "__relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider": false,
                           "__relay_internal__pv__PolarisShortDramaEnabledrelayprovider": false,
                           "__relay_internal__pv__PolarisAIGMMediaWebLabelEnabledrelayprovider": false]))
+        }
         var seenAttempts = Set<String>()
         for (endpoint, docId, name, variables) in attempts {
             let varsData = (try? JSONSerialization.data(
@@ -258,8 +282,14 @@ final class Engine {
         return scopedToPost(items, shortcode: shortcode)
     }
 
+    private func postUrl(_ shortcode: String, _ hint: MediaCategory) -> String {
+        hint == .reels
+            ? "https://www.instagram.com/reel/\(shortcode)/"
+            : "https://www.instagram.com/p/\(shortcode)/"
+    }
+
     private func savefrom(_ shortcode: String, hint: MediaCategory) async throws -> [MediaItem] {
-        let postUrl = "https://www.instagram.com/p/\(shortcode)/"
+        let postUrl = postUrl(shortcode, hint)
         _ = try? await router.fetch(
             "savefrom", "https://en1.savefrom.net/15xA/download-from-instagram",
             kind: "page")
@@ -305,45 +335,6 @@ final class Engine {
             }
         }
         return items
-    }
-
-    private func interapi(_ shortcode: String, hint: MediaCategory) async throws -> [MediaItem] {
-        let postUrl = "https://www.instagram.com/p/\(shortcode)/"
-        let encoded = postUrl.addingPercentEncoding(
-            withAllowedCharacters: .alphanumerics.union(
-                CharacterSet(charactersIn: "-._~"))) ?? postUrl
-        let raw = try await router.fetch(
-            "interapi", "https://api.interapi.dev/api/v1/instagram?url=\(encoded)")
-        guard let data = raw.data(using: .utf8),
-              let parsed = (try? JSONSerialization.jsonObject(with: data))
-                as? [String: Any] else { return [] }
-        let media = jArr(parsed["media"])
-            ?? jArr(jDict(parsed["data"])?["media"]) ?? []
-        var best: [String: (Int, MediaItem)] = [:]
-        var order: [String] = []
-        for entry in media {
-            guard let map = jDict(entry) else { continue }
-            let url = jStr(map["url"])
-            if !isCdnUrl(url) { continue }
-            let path = URL(string: url)?.path ?? ""
-            var size = 0
-            let quality = jStr(map["quality"])
-            if let m = quality.firstRegexMatch("^(\\d+)x(\\d+)"),
-               let w = quality.group(m, 1), let h = quality.group(m, 2),
-               let wi = Int(w), let hi = Int(h) {
-                size = wi * hi
-            }
-            let lower = path.lowercased()
-            let isVideo = jStr(map["type"]) == "video"
-                || lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")
-            if best[path] == nil || size > best[path]!.0 {
-                if best[path] == nil { order.append(path) }
-                best[path] = (size, MediaItem(
-                    kind: isVideo ? .video : .picture, url: url,
-                    shortcode: shortcode, thumbUrl: isVideo ? "" : url, route: "interapi", category: hint))
-            }
-        }
-        return order.compactMap { best[$0]?.1 }
     }
 
     func jwtMediaUrl(_ token: String) -> String? {
@@ -396,6 +387,37 @@ final class Engine {
             items.append(MediaItem(kind: isVideo ? .video : .picture, url: url,
                                    shortcode: shortcode, thumbUrl: isVideo ? "" : url, route: "indown",
                                    category: vt == "story" ? .stories : hint))
+        }
+        return items
+    }
+
+    /// downloadgram.org — verified 2026-12-26: photo/reel/
+    /// carousel complete (6/6), full-size, ~1s, no token.
+    /// Links are cdn.downloadgram.org/?token=<JWT {url}>.
+    private func downloadgram(_ shortcode: String,
+                              hint: MediaCategory) async throws -> [MediaItem] {
+        let raw = try await router.fetch(
+            "downloadgram", "https://api.downloadgram.org/media",
+            referer: "https://downloadgram.org/",
+            form: ["url": postUrl(shortcode, hint), "v": "3", "lang": "en"],
+            extraHeaders: [
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": "https://downloadgram.org",
+            ], timeout: 12)
+        var items: [MediaItem] = []
+        var seen = Set<String>()
+        for m in raw.regexMatches(
+            "token=([A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)") {
+            guard let token = raw.group(m, 1),
+                  let url = jwtMediaUrl(token), isCdnUrl(url) else { continue }
+            let path = URL(string: url)?.path ?? ""
+            if !seen.insert(path).inserted { continue }
+            let lower = path.lowercased()
+            let isVideo = lower.hasSuffix(".mp4") || lower.hasSuffix(".mov")
+            items.append(MediaItem(kind: isVideo ? .video : .picture,
+                                   url: url, shortcode: shortcode,
+                                   thumbUrl: isVideo ? "" : url,
+                                   route: "downloadgram", category: hint))
         }
         return items
     }
@@ -460,7 +482,7 @@ final class Engine {
         let raw = try await router.fetch(
             "snapsave", "https://snapsave.app/action.php?lang=en",
             referer: "https://snapsave.app/",
-            form: ["url": "https://www.instagram.com/p/\(shortcode)/"],
+            form: ["url": postUrl(shortcode, hint)],
             extraHeaders: [
                 "Content-Type": "application/x-www-form-urlencoded",
                 "Origin": "https://snapsave.app",
@@ -476,6 +498,15 @@ final class Engine {
                     .removingPercentEncoding ?? url
             }
             url = unescapeHtml(url)
+            // Current snapsave links are d.rapidcdn.app/?token=<JWT>
+            // whose payload holds the CDN url (verified 2026-12-26).
+            if !isCdnUrl(url),
+               let tm = url.firstRegexMatch(
+                   "token=([A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+)"),
+               let token = url.group(tm, 1),
+               let decoded = jwtMediaUrl(token) {
+                url = decoded
+            }
             if !isCdnUrl(url) { return }
             let path = URL(string: url)?.path ?? ""
             if !seen.insert(path).inserted { return }
@@ -513,8 +544,23 @@ final class Engine {
     }
 
     private func ogMeta(_ shortcode: String, hint: MediaCategory) async throws -> [MediaItem] {
+        let paths = hint == .reels
+            ? ["/reel/\(shortcode)/", "/p/\(shortcode)/"]
+            : ["/p/\(shortcode)/", "/reel/\(shortcode)/"]
+        for path in paths {
+            if let items = try? await ogMetaPage(path, shortcode: shortcode, hint: hint),
+               !items.isEmpty {
+                return items
+            }
+        }
+        return []
+    }
+
+    private func ogMetaPage(_ path: String, shortcode: String,
+                            hint: MediaCategory) async throws -> [MediaItem] {
         let page = try await router.fetch(
-            "og_meta", "https://www.instagram.com/reel/\(shortcode)/", kind: "page")
+            "og_meta", "https://www.instagram.com\(path)", kind: "page",
+            timeout: 10)
         if let m = page.firstRegexMatch(
             "property=\"og:video(?::secure_url)?\"\\s+content=\"([^\"]+)\""),
            let url = page.group(m, 1) {
@@ -533,9 +579,15 @@ final class Engine {
 
     // MARK: - Race
 
+    /// Mirror set kept after 2026-12-26 live testing of 24
+    /// sites: indown + downloadgram + snapsave returned complete
+    /// media; savefrom is Cloudflare-blocked from some IPs but
+    /// works from residential ones. interapi now needs an API
+    /// key (401) and was removed. Each mirror is one function
+    /// above; delete its surface entry to disable it.
     private static let authoritative: Set<String> = [
         "polaris_page", "graphql", "media_api", "savefrom",
-        "interapi", "indown", "snapsave",
+        "downloadgram", "indown", "snapsave",
     ]
 
     /// Race the surfaces in parallel. An authoritative surface with
@@ -564,13 +616,13 @@ final class Engine {
             ("embed_captioned", { try await self.embed(shortcode, captioned: true, hint: hint, context: context) }),
             ("media_api", { try await self.mediaApi(shortcode, hint: hint) }),
             ("embed", { try await self.embed(shortcode, captioned: false, hint: hint, context: context) }),
-            ("savefrom", { try await self.savefrom(shortcode, hint: hint) }),
-            ("interapi", { try await self.interapi(shortcode, hint: hint) }),
             ("indown", {
-                try await self.indown("https://www.instagram.com/p/\(shortcode)/",
+                try await self.indown(self.postUrl(shortcode, hint),
                                       shortcode: shortcode, hint: hint)
             }),
+            ("downloadgram", { try await self.downloadgram(shortcode, hint: hint) }),
             ("snapsave", { try await self.snapsave(shortcode, hint: hint) }),
+            ("savefrom", { try await self.savefrom(shortcode, hint: hint) }),
         ]
         let allowed = Set(router.order(surfaces.map { $0.0 }))
         let active = surfaces.filter { allowed.contains($0.0) }
@@ -585,8 +637,16 @@ final class Engine {
                 try? await Task.sleep(nanoseconds: 28_000_000_000)
                 race.finish()
             }
+            let mirrors: Set<String> = ["savefrom", "downloadgram", "indown", "snapsave"]
             for (route, run) in active {
                 Task {
+                    if mirrors.contains(route) {
+                        // Official surfaces get a head start; mirrors
+                        // only add load (and stale copies) when the
+                        // official answer is already complete.
+                        try? await Task.sleep(nanoseconds: 700_000_000)
+                        if race.isFinished { return }
+                    }
                     do {
                         // Filter foreign media BEFORE the race counts
                         // it, so it cannot finish the race and then
@@ -633,18 +693,46 @@ final class Engine {
                                  expected: expected, gated: wasGated)
         }
         var all = merged
-        if usable(all).isEmpty && !expectVideo {
+        if usable(all).isEmpty {
+            // og:video is the cheapest reel fallback; it must run
+            // for known videos too, not only unknown posts.
             if let items = try? await ogMeta(shortcode, hint: hint) {
+                all = uniqueMediaItems(all + items)
+            }
+        }
+        if usable(all).isEmpty && !router.rateLimited {
+            // One limited retry of the official surfaces only:
+            // transient empty SSR answers are common logged out.
+            for run in [surfaces[0].1, surfaces[1].1, surfaces[3].1] {
+                if let items = try? await run(), !usable(items).isEmpty {
+                    all = uniqueMediaItems(all + items)
+                    break
+                }
+            }
+            if usable(all).isEmpty,
+               let items = try? await ogMeta(shortcode, hint: hint) {
                 all = uniqueMediaItems(all + items)
             }
         }
         auth = usable(all).filter { Self.authoritative.contains($0.route) }
         let result = (!auth.isEmpty && usable(all).count <= auth.count)
             ? auth : usable(all)
+        let finalItems = Self.dropPoster(result, expected: expected,
+                                         expectVideo: expectVideo)
+        var failure: IgdlError?
+        if finalItems.isEmpty {
+            let kind: IgdlErrorKind = wasGated ? .gated
+                : router.rateLimited ? .rateLimited
+                : router.lastStatus == 404 ? .notFound
+                : router.lastStatus == 401 || router.lastStatus == 403
+                    ? .gated : .responseChanged
+            failure = IgdlError(
+                IgdlError.userMessage(kind, subject: "This post"),
+                kind: kind)
+        }
         return ResolveResult(
-            items: Self.dropPoster(result, expected: expected,
-                                   expectVideo: expectVideo),
-            expected: expected, gated: wasGated)
+            items: finalItems,
+            expected: expected, gated: wasGated, failure: failure)
     }
 }
 
@@ -706,6 +794,11 @@ private final class RaceState {
         }
         continuation = cont
         lock.unlock()
+    }
+
+    var isFinished: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return finished
     }
 
     func finish() {

@@ -91,6 +91,23 @@ extension Engine {
 
     private func toProfile(_ user: [String: Any], _ username: String) -> ProfileInfo {
         let hd = jDict(user["hd_profile_pic_url_info"])
+        // Every profile-picture candidate Instagram offers, with
+        // actual dimensions where reported. Largest wins; URLs
+        // are never edited.
+        var picCandidates: [(url: String, width: Int, height: Int)] = []
+        if let hd {
+            picCandidates.append((jStr(hd["url"]),
+                                  safeInt(hd["width"]), safeInt(hd["height"])))
+        }
+        for version in jArr(user["hd_profile_pic_versions"]) ?? [] {
+            if let v = jDict(version) {
+                picCandidates.append((jStr(v["url"]),
+                                      safeInt(v["width"]), safeInt(v["height"])))
+            }
+        }
+        picCandidates.append((jStr(user["profile_pic_url_hd"]), 0, 0))
+        picCandidates.append((jStr(user["profile_pic_url"]), 0, 0))
+        let bestPic = largestProfilePic(picCandidates)
         func countOf(_ edgeKey: String, _ flatKey: String) -> Int {
             // Flat counts are totals. The timeline edge "count"
             // can be just the first page size (12), which is how
@@ -102,17 +119,14 @@ extension Engine {
             }
             return 0
         }
-        // Keep the ORIGINAL urls here. Stripping the size crop can
-        // produce a URL the CDN rejects; display falls back through
-        // picCandidates and only the download prefers full-size.
         return ProfileInfo(
             username: username,
             fullName: jStr(user["full_name"]),
             picUrl: jStr(user["profile_pic_url"]),
-            picUrlHd: {
-                let a = hd.map { jStr($0["url"]) } ?? ""
-                return a.isEmpty ? jStr(user["profile_pic_url_hd"]) : a
-            }(),
+            picUrlHd: bestPic?.url ?? "",
+            picWidth: bestPic?.width ?? 0,
+            picHeight: bestPic?.height ?? 0,
+            picUrls: picCandidates.map { $0.url }.filter { !$0.isEmpty },
             posts: countOf("edge_owner_to_timeline_media", "media_count"),
             followers: countOf("edge_followed_by", "follower_count"),
             following: countOf("edge_follow", "following_count"),
@@ -133,7 +147,14 @@ extension Engine {
         for edge in edges {
             guard let edgeMap = jDict(edge) else { continue }
             var node = jDict(edgeMap["node"]) ?? [:]
-            if let media = jDict(node["media"]) { node = media }
+            if let media = jDict(node["media"]) {
+                node = media
+                // Clip connections wrap items in "media" and may omit the type.
+                if node["media_type"] == nil && node["is_video"] == nil
+                    && node["carousel_media"] == nil && node["video_versions"] != nil {
+                    node["is_video"] = true
+                }
+            }
             let code = {
                 let a = jStr(node["code"])
                 return a.isEmpty ? jStr(node["shortcode"]) : a
@@ -193,7 +214,24 @@ extension Engine {
         guard var merged = base else { return other }
         if merged.fullName.isEmpty { merged.fullName = other.fullName }
         if merged.picUrl.isEmpty { merged.picUrl = other.picUrl }
-        if merged.picUrlHd.isEmpty { merged.picUrlHd = other.picUrlHd }
+        // Largest actual picture wins across surfaces; first
+        // non-empty was how a 150px SSR avatar beat a 1080px one.
+        let mergedArea = merged.picWidth * merged.picHeight
+        let otherArea = other.picWidth * other.picHeight
+        if otherArea > mergedArea
+            || (merged.picUrlHd.isEmpty && !other.picUrlHd.isEmpty) {
+            merged.picUrlHd = other.picUrlHd
+            merged.picWidth = other.picWidth
+            merged.picHeight = other.picHeight
+        }
+        for url in other.picUrls + [other.picUrlHd, other.picUrl]
+        where !url.isEmpty && !merged.picUrls.contains(url) {
+            merged.picUrls.append(url)
+        }
+        merged.picUrls.sort {
+            let a = picSizeFromUrl($0), b = picSizeFromUrl($1)
+            return a.width * a.height > b.width * b.height
+        }
         merged.posts = max(merged.posts, other.posts)
         merged.followers = max(merged.followers, other.followers)
         merged.following = max(merged.following, other.following)
@@ -372,13 +410,46 @@ extension Engine {
             }
         }
 
+        // Avatar still small/unknown: users/<pk>/info carries
+        // hd_profile_pic_url_info at full size for public accounts.
+        if let current = info, !current.userId.isEmpty,
+           max(current.picWidth, current.picHeight) < 720,
+           let raw = try? await router.fetch(
+            "user_info",
+            "https://www.instagram.com/api/v1/users/\(current.userId)/info/"),
+           let data = raw.data(using: .utf8),
+           let parsed = (try? JSONSerialization.jsonObject(with: data))
+            as? [String: Any],
+           let user = jDict(parsed["user"]) {
+            info = mergeProfile(info, toProfile(user, username))
+        }
+
         guard var profile = info else {
+            let kind: IgdlErrorKind = router.rateLimited ? .rateLimited
+                : router.lastStatus == 404 ? .notFound
+                : router.lastStatus == 401 || router.lastStatus == 403
+                    ? .gated : .responseChanged
             throw IgdlError(
-                "Could not open @\(username). (HTTP \(router.lastStatus))")
+                IgdlError.userMessage(kind, subject: "@\(username)"),
+                kind: kind)
         }
         // Posts count from the timeline connection itself.
         if let count = timeline?["count"] {
             profile.posts = max(profile.posts, safeInt(count))
+        }
+        // SSR has no media_count; og:description carries the
+        // real total ("8,692 Posts, ...") on the profile page.
+        if profile.posts <= 12,
+           let page = try? await router.fetch(
+            "profile_page", "https://www.instagram.com/\(username)/",
+            kind: "page", anonymous: true),
+           let m = page.firstRegexMatch(
+            "property=\"og:description\"\\s+content=\"([0-9][0-9,.KM]*) Posts"),
+           let raw = page.group(m, 1) {
+            let cleaned = raw.replacingOccurrences(of: ",", with: "")
+            if let n = Int(cleaned) {
+                profile.posts = max(profile.posts, n)
+            }
         }
 
         var posts = edgesToPosts(timeline)
@@ -429,12 +500,15 @@ extension Engine {
         for (name, value) in harvestedSnapshot()
         where name.contains("ProfilePostsTab") {
             var variables = value.1
+            // Harvested variables are username-based today;
+            // replaying another profile's harvest is stale-by-one.
             if variables["id"] != nil { variables["id"] = info.pageId }
-            if let cursor {
-                variables["after"] = cursor
-                variables["first"] = 12
+            if variables["username"] != nil {
+                variables["username"] = info.username
             }
-            attempts.append((name, value.0, variables))
+            variables["after"] = cursor ?? NSNull()
+            variables["first"] = 12
+            attempts.insert((name, value.0, variables), at: 0)
         }
         for (name, docId, variables) in attempts {
             guard let data = try? await graphqlPost(
@@ -448,6 +522,19 @@ extension Engine {
             if let found, !(jArr(found["edges"]) ?? []).isEmpty {
                 let next = jDict(found["page_info"]).map { jStr($0["end_cursor"]) } ?? ""
                 if cursor == nil || next != cursor { return found }
+            }
+            // HTTP 200 + field_exception + empty edges is a
+            // known flake, not end-of-list: one retry.
+            if let retry = try? await graphqlPost(
+                "posts_tab", "/api/graphql", docId, name, variables,
+                referer: "https://www.instagram.com/\(info.username)/") {
+                let payload: Any = retry["data"] ?? retry
+                let found =
+                    namedConnection(payload, "polaris_ordered_timeline_connection")
+                    ?? findConnection(payload)
+                if let found, !(jArr(found["edges"]) ?? []).isEmpty {
+                    return found
+                }
             }
         }
         return nil
@@ -464,154 +551,133 @@ extension Engine {
                 (pageInfo?["has_next_page"] as? Bool) == true && !posts.isEmpty)
     }
 
-    /// Reels tab: page connection + clips connection pagination.
-    func loadReels(_ info: ProfileInfo, maxPages: Int = 40) async -> [GridPost] {
+    /// Every video in the Reels tab (used by bulk download).
+    func loadReels(_ info: ProfileInfo, maxPages: Int = 100) async -> [GridPost] {
         var posts: [GridPost] = []
-        var positionByCode: [String: Int] = [:]
-        func absorb(_ batch: [GridPost]) {
-            // The Clips connection may include feed videos; only nodes
-            // carrying explicit clip evidence belong in the Reels result.
-            for post in batch where post.isClip {
-                if let index = positionByCode[post.shortcode] {
-                    posts[index] = posts[index].merging(post)
-                } else {
-                    positionByCode[post.shortcode] = posts.count
-                    posts.append(post)
-                }
+        var cursor = ""
+        var consecutiveFailures = 0
+        for _ in 0..<maxPages {
+            let page = await reelsPage(info, cursor: cursor,
+                                       seen: Set(posts.map { $0.shortcode }))
+            let before = posts.count
+            posts = uniqueGridPosts(posts + page.posts)
+            if page.failed && posts.count == before {
+                consecutiveFailures += 1
+                if consecutiveFailures >= 2 { break }
+                continue
+            }
+            consecutiveFailures = 0
+            if !page.hasNext { break }
+            if page.cursor == cursor && posts.count == before { break }
+            cursor = page.cursor
+        }
+        return posts
+    }
+
+    /// One "More" step: keeps requesting until about a screenful of new
+    /// videos arrives, the list ends, or a small request budget is spent.
+    func reelsPage(_ info: ProfileInfo, cursor start: String, seen: Set<String>)
+        async -> (posts: [GridPost], cursor: String, hasNext: Bool, failed: Bool) {
+        var posts: [GridPost] = []
+        var known = seen
+        var cursor = start
+        var hasNext = true
+        var failed = false
+
+        func absorb(_ connection: [String: Any]?) {
+            for post in edgesToPosts(connection)
+            where (post.isClip || post.isVideo)
+                && known.insert(post.shortcode).inserted {
+                posts.append(post)
             }
         }
 
-        var connection: [String: Any]?
-        if let page = try? await router.fetch(
+        // The page HTML carries the first batch AND its cursor.
+        // Discarding page_info made bulk stop at ~12 and every
+        // "More videos" tap re-walk page 1.
+        if start.isEmpty, let page = try? await router.fetch(
             "reels_tab", "https://www.instagram.com/\(info.username)/reels/",
             kind: "page") {
             harvestPreloaders(page)
             for blob in extractJsonBlobs(page) {
-                connection =
-                    namedConnection(blob, "xdt_api__v1__clips__user__connection_v2")
-                    ?? findConnection(blob)
-                if connection != nil { break }
-            }
-        }
-        absorb(edgesToPosts(connection))
-
-        var cursor = jDict(connection?["page_info"])
-            .map { jStr($0["end_cursor"]) } ?? ""
-        var hasNext = (jDict(connection?["page_info"])?["has_next_page"]
-            as? Bool) == true
-
-        // The reels page connection often omits has_next_page,
-        // so pagination must be attempted at least once even
-        // when the first page arrived — otherwise only the
-        // first 12 reels show until posts pagination surfaces
-        // the rest as timeline clips.
-        var attemptedPagination = false
-        var stalls = 0
-        // First GraphQL attempt restarts from the top (after: null)
-        // so the newest reel cannot be skipped by a stale page
-        // connection cursor; later attempts paginate normally.
-        var freshFirstPage = true
-        for _ in 0..<maxPages
-        where !info.userId.isEmpty
-            && (posts.isEmpty || hasNext || !attemptedPagination) {
-            attemptedPagination = true
-            var found: [String: Any]?
-            var attempts: [(String, String, [String: Any])] = [
-                ("PolarisProfileReelsTabContentQuery_connection",
-                 "7845543455542541",
-                 ["after": (freshFirstPage || cursor.isEmpty)
-                      ? NSNull() : cursor,
-                  "data": ["page_size": 12, "include_feed_video": true,
-                           "target_user_id": info.userId],
-                  "first": 12]),
-                ("PolarisProfileReelsTabContentQuery_connection",
-                 "29285972954340351",
-                 ["after": (freshFirstPage || cursor.isEmpty)
-                      ? NSNull() : cursor,
-                  "data": ["include_feed_video": true, "page_size": 12,
-                           "target_user_id": info.userId],
-                  "first": 12, "id": info.userId]),
-            ]
-            // Harvested reels query first, retargeted to this user
-            // and cursor — doc_ids rotate, harvested ones are live.
-            for (name, value) in harvestedSnapshot()
-            where name.contains("ProfileReelsTab") {
-                var variables = value.1
-                guard var data = variables["data"] as? [String: Any],
-                      data["target_user_id"] != nil else { continue }
-                data["target_user_id"] = info.userId
-                variables["data"] = data
-                if variables["id"] != nil { variables["id"] = info.userId }
-                variables["after"] = (freshFirstPage || cursor.isEmpty)
-                    ? NSNull() as Any : cursor
-                attempts.insert((name, value.0, variables), at: 0)
-            }
-            for (name, docId, variables) in attempts {
-                guard let data = try? await graphqlPost(
-                    "reels_tab", "/graphql/query", docId, name, variables,
-                    referer: "https://www.instagram.com/\(info.username)/reels/")
-                else { continue }
-                let payload: Any = data["data"] ?? data
-                found =
-                    namedConnection(payload,
-                                    "xdt_api__v1__clips__user__connection_v2")
-                    ?? findConnection(payload)
-                // A page of only already-seen reels is not progress:
-                // keep trying the next attempt instead of stopping.
-                if let found, edgesToPosts(found)
-                    .contains(where: { $0.isClip && positionByCode[$0.shortcode] == nil }) {
+                if let found = namedConnection(
+                    blob, "polaris_clips_connection") {
+                    absorb(found)
+                    let pageInfo = jDict(found["page_info"])
+                    let next = pageInfo.map { jStr($0["end_cursor"]) } ?? ""
+                    if !next.isEmpty {
+                        cursor = next
+                        hasNext = (pageInfo?["has_next_page"] as? Bool) ?? true
+                    }
                     break
                 }
             }
-            guard let found else { break }
+        }
+
+        var requests = 0
+        while hasNext && posts.count < 24 && requests < 8 {
+            requests += 1
+            var found: [String: Any]?
+            // Logged-out reels query (verified 2026-12-26):
+            // username-based on /api/graphql. The old
+            // target_user_id docs on /graphql/query answer 401
+            // logged out and poisoned the route cooldown.
+            var attempts: [(String, String, [String: Any])] = [
+                ("PolarisLoggedOutDesktopWWWProfileReelsTabContentQuery",
+                 "30218390884417269",
+                 ["after": (cursor.isEmpty) ? NSNull() : cursor,
+                  "first": 12, "username": info.username]),
+            ]
+            for (name, value) in harvestedSnapshot()
+            where name.contains("ProfileReelsTab") {
+                var variables = value.1
+                if variables["username"] != nil {
+                    variables["username"] = info.username
+                }
+                if var data = variables["data"] as? [String: Any],
+                   data["target_user_id"] != nil {
+                    data["target_user_id"] = info.userId
+                    variables["data"] = data
+                }
+                if variables["id"] != nil { variables["id"] = info.userId }
+                variables["after"] = (cursor.isEmpty)
+                    ? NSNull() as Any : cursor
+                variables["first"] = 12
+                attempts.insert((name, value.0, variables), at: 0)
+            }
+            for (name, docId, variables) in attempts {
+                let endpoint = name.contains("LoggedOut")
+                    ? "/api/graphql" : "/graphql/query"
+                guard let data = try? await graphqlPost(
+                    "reels_tab", endpoint, docId, name, variables,
+                    referer: "https://www.instagram.com/\(info.username)/reels/")
+                else { continue }
+                let payload: Any = data["data"] ?? data
+                let candidate = namedConnection(
+                    payload, "polaris_clips_connection")
+                    ?? findConnection(payload)
+                // An empty connection is a failed doc_id, not the
+                // end of the list: try the next attempt.
+                if let candidate,
+                   !(jArr(candidate["edges"]) ?? []).isEmpty {
+                    found = candidate
+                    break
+                }
+            }
+            guard let found else { failed = true; break }
             let before = posts.count
-            absorb(edgesToPosts(found))
+            absorb(found)
+            _ = before
             let pageInfo = jDict(found["page_info"])
             let next = pageInfo.map { jStr($0["end_cursor"]) } ?? ""
-            // Missing has_next_page is not false: a live cursor
-            // means try the next page.
             hasNext = (pageInfo?["has_next_page"] as? Bool) ?? !next.isEmpty
-            freshFirstPage = false
-            stalls = posts.count == before ? stalls + 1 : 0
-            if stalls >= 2 || next.isEmpty || next == cursor { break }
+            if next.isEmpty || next == cursor { hasNext = false; break }
             cursor = next
         }
-        posts.sort { $0.takenAt > $1.takenAt }
-        return posts
+        return (posts, cursor, hasNext, failed)
     }
 
     // MARK: - Picture / stories / highlights
-
-    /// Full-size profile picture item. thumbUrl keeps the original
-    /// URL so preview can fall back if the stripped URL fails.
-    func profilePic(_ username: String) async -> MediaItem? {
-        if let loaded = try? await loadProfile(username) {
-            let best = loaded.info.bestPic
-            if !best.isEmpty {
-                return MediaItem(kind: .picture, url: fullSizePic(best),
-                                 username: username, thumbUrl: best,
-                                 route: "profile_page")
-            }
-        }
-        guard let page = try? await router.fetch(
-            "profile_page", "https://www.instagram.com/\(username)/", kind: "page")
-        else { return nil }
-        let cleaned = cleanEscaped(page)
-        for pattern in [
-            "\"profile_pic_url_hd\"\\s*:\\s*\"(https://[^\"]+)\"",
-            "\"profile_pic_url\"\\s*:\\s*\"(https://[^\"]+)\"",
-            "property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)",
-        ] {
-            if let m = cleaned.firstRegexMatch(pattern),
-               let raw = cleaned.group(m, 1) {
-                let original = unescapeHtml(raw)
-                return MediaItem(kind: .picture, url: fullSizePic(original),
-                                 username: username, thumbUrl: original,
-                                 route: "profile_page")
-            }
-        }
-        return nil
-    }
 
     /// Current public stories. Empty means none/expired/login-walled.
     func stories(_ username: String) async -> [MediaItem] {
